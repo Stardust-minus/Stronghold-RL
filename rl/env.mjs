@@ -57,9 +57,10 @@ export const PROCURE_ONLY = createBotPrepSteps({ arrangeSteps: none, equipItems:
 // before legacy's shop. Which ones a seat keeps:
 //   PRE_LEGACY (the teacher's procurement, PROCURE_ONLY): all four — the teacher stays production legacy.
 //   PRE_MODEL (a policy seat; option legacyPre overrides): commands and economy commands yes (the policy has no command
-//     action; on 二期 no band has commands, so both are no-ops there), selfPlan yes (it only changes legacy's own half of
-//     the seat — lineup and the keep rules while arranging — toward the seat's focus, which for a natPlan seat is P's band
-//     bond = P; legacy itself arranges this way since 0.4.0), pagerUse no (procurement: it equips the module to roll a
+//     action; on 二期 no band has commands, so both are no-ops there), selfPlan no (it names legacy's own procurement focus
+//     as the plan's main: +30 buy weight, which a policy seat does not use, and as side effects +7.5 lineup weight and keep
+//     rules while arranging; v1.0.0 on 二期下 solo:ABYSS setting a: 0.674 with it, 0.702 without, paired +0.027 ± 0.018;
+//     off also keeps the seat as the policy was trained), pagerUse no (procurement: it equips the module to roll a
 //     same-bond offer and takes it, a reward decision of the policy; the item stays for legacy's equip step), and faHunt no:
 //     0.4.0's resolveTemp (prepEnd, so inside LAYOUT_ONLY) runs §37.67's Final Assault item hunt for every bot seat — it sells
 //     the bench and spends the funds on refreshes and damage items after the layout — which is procurement, the policy's
@@ -67,7 +68,7 @@ export const PROCURE_ONLY = createBotPrepSteps({ arrangeSteps: none, equipItems:
 //   PRE_NAT (natPlan.teacher 'nat', a route bot, not production legacy): commands only, so the BC teacher procures as before
 //     (its prepEnd keeps the hunt, as production's bots do).
 export const PRE_LEGACY = Object.freeze({ commands: true, useCommand: true, self: true, pager: true, faHunt: true });
-export const PRE_MODEL = Object.freeze({ commands: true, useCommand: true, self: true, pager: false, faHunt: false });
+export const PRE_MODEL = Object.freeze({ commands: true, useCommand: true, self: false, pager: false, faHunt: false });
 export const PRE_NAT = Object.freeze({ commands: true, useCommand: true, self: false, pager: false, faHunt: true });
 
 // Rewards are mostly the team's (the owner's call of 2026-11-11: no learning to sacrifice a teammate): per decision,

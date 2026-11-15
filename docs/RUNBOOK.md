@@ -203,8 +203,9 @@ Five patches, all against `17d15049` (game 0.4.0; the set of v1.0.0 was against 
   spendDown and the Ioleta force flag;
 - `0005-prep-pre-steps-export.patch`: `botPrepPreForTraining`, the steps 0.4.0's `botPrepBeginSteps` runs before legacy's
   prep (指令 drafts and economy commands, the seat's own plan `selfPlan`, the 杰西卡 pager), each switchable. The env runs
-  them once per prep: all of them for the teacher, all but the pager for a policy seat (`env.mjs` PRE_MODEL, option
-  `legacyPre`).
+  them once per prep: all of them for the teacher, only the command steps for a policy seat (`env.mjs` PRE_MODEL,
+  option `legacyPre`); it also gates the Final Assault item hunt that 0.4.0's `resolveTemp` runs (off for a policy seat:
+  procurement).
 
 All hooks are gated on fields the server never sets. To refresh them against a newer game commit:
 

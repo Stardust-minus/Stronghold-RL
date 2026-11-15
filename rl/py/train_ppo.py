@@ -98,7 +98,7 @@ ap.add_argument('--strict-preview', action='store_true', help='strict preview fo
 ap.add_argument('--xplace', default=None, help='xplace: env xPlace JSON (learned layout scorer, no sims), training envs and in-run evals')
 ap.add_argument('--picker-head', default=None, help='boss-round layout picker in the training envs and in-run evals (env pickerHead; with --picker-trunk, a frozen JS trunk export; boss rehearsal 0)')
 ap.add_argument('--picker-trunk', default=None); ap.add_argument('--picker-k', type=int, default=8)
-ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: legacy\'s 0.4.0 steps a policy seat keeps (default: commands, useCommand, self on; pager, faHunt off)')
+ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: legacy\'s 0.4.0 steps a policy seat keeps (default: commands, useCommand on; self, pager, faHunt off)')
 ap.add_argument('--seat-plan', action='store_true', help='(0.4.0) train under the one-round-trip prep plan (env seatPlanEcon); in-run evals too')
 ap.add_argument('--version', default=None, help='(0.4.0) game version (shared/versions.js id; default act2autochess = 二期下): every env process and the in-run evals')
 ap.add_argument('--nat-plan', default=None, help='(11-13) NAT arm: env natPlan JSON (plan pair obs block, national / secondary terms, potential); in-run evals too')
