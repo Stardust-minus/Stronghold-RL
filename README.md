@@ -131,8 +131,8 @@ Measured on the final runs; [docs/RUNBOOK.md](docs/RUNBOOK.md) §8 has every sta
 | Path | Content |
 |---|---|
 | `rl/` | Overlaid onto the game checkout as `tools/rl/`. Node: environment, observation / action spec, stdin/stdout server, BC recorder, JS inference, placement pickers and parity checks. Python: PPO / BC trainers, evaluation, export, picker and placement trainers, diagnostics. File map: [rl/README.md](rl/README.md). `rl/final/` is the final pipeline, `rl/release/` the release export and the JS player. |
-| `patches/` | Server changes the environment needs, against Stronghold-Protocol `9d6a1b4e`: the seat plan of a model-AI seat, the strict-preview field model, and training-only hooks (placement candidates, label seeds, teammate-proxy options). All are inert for legacy and human seats. |
-| `setup.sh` | Clones the game repository, pins `9d6a1b4e`, replaces `tools/rl` with `rl/` and applies `patches/`. |
+| `patches/` | Server changes the environment needs, against Stronghold-Protocol `17d15049` (0.4.0): the seat plan of a model-AI seat, the strict-preview field model, training-only hooks (placement candidates, label seeds, teammate-proxy options) and the export of legacy's pre-prep steps. All are inert for legacy and human seats. |
+| `setup.sh` | Clones the game repository, pins `17d15049`, replaces `tools/rl` with `rl/` and applies `patches/`. The v1.0.0 models were trained on `9d6a1b4e`: build that tree with this repository's `340c047` and its own `setup.sh`. |
 | `scripts/` | Generic launchers from the earlier recipe: `train.sh` and `eval.sh`. |
 | `docs/` | [DESIGN](docs/DESIGN.md) (the system), [FINDINGS](docs/FINDINGS.md) (what we learned), [RESULTS](docs/RESULTS.md) (the numbers), [EXPERIMENTS](docs/EXPERIMENTS.md) (every run in order, failures included), [RUNBOOK](docs/RUNBOOK.md) (commands and hardware); `docs/curves/` the in-run eval CSVs. |
 | `RELEASE.md` | the release asset layout and how to load and run a released model with its pickers |
@@ -140,12 +140,20 @@ Measured on the final runs; [docs/RUNBOOK.md](docs/RUNBOOK.md) §8 has every sta
 ## Quick start
 
 ```sh
-./setup.sh                      # → ./Stronghold-Protocol at 9d6a1b4e with tools/rl and the patches
+./setup.sh                      # → ./Stronghold-Protocol at 17d15049 (0.4.0) with tools/rl and the patches
 cd Stronghold-Protocol
 node tools/rl/vcheck.mjs        # observation layouts and their dataIds (Node 24)
+SPRL_VERSION='act3autochess@V3_1' node tools/rl/vcheck.mjs   # another game version (one per process, below)
 node tools/rl/smoke.mjs --matches 1 --configs solo:NORMAL --only random
 node tools/rl/release/play.mjs <release dir> --matches 4   # a released model with its pickers, in JS (RELEASE.md)
 ```
+
+**Game versions (0.4.0).** The game ships several official versions: `act2autochess` (二期下, the default data
+`data/*.json`, the version of the v1.0.0 models), `act2autochess@V2_1` (二期上, no ABYSS mode) and `act3autochess@V3_1`
+(规程·序列Ⅰ, its own rules: 26 bonds, 5 equipment slots, 指令, a solo ladder of 规程等级 1–20). A process plays one version
+(`rl/version.mjs`: `SPRL_VERSION` or `--version`; Python: `--version` of `eval.py` / `train_ppo.py`). The vocabulary and
+the dataId come from that version's data (二期下 keeps `act2autochess-75d38e72a6cf`); a config may name an official mode
+(`solo:mode_single_20`). Every option is off by default.
 
 Training needs Python 3.12 with PyTorch, numpy and tensorboard (`pip install -r requirements.txt`). Most of the cost
 is the environments, which run on CPU. One GPU is enough for the learner.

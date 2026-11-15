@@ -1846,6 +1846,7 @@ export class SPEnv {
     const st = endSeatPlan(ps);
     if (!st) return;
     if (used !== null) { const h = (this.planStats.rerolls ||= {}); h[used] = (h[used] || 0) + 1; } // preps by refreshes used
+    if (st.by) { const h = (this.planStats.by ||= {}); for (const [k, v] of Object.entries(st.by)) h[k] = (h[k] || 0) + v; } // stops by cause
     let any = false;
     for (const k of Object.keys(this.planStats.stops)) {
       this.planStats.stops[k] += st[k] || 0;

@@ -41,6 +41,8 @@ def run(a, policy=None):
                     **({'visibleOnly': True} if getattr(a, 'visible_only', False) else {}), **({'strictPreview': True} if getattr(a, 'strict_preview', False) else {})}
             if getattr(a, 'version', None):
                 opts['version'] = a.version  # (0.4.0) the game version of every env process (tools/rl/version.mjs)
+            if getattr(a, 'vocab_from', None):
+                opts['vocabFrom'] = a.vocab_from  # (0.4.0) encode with another version's vocabulary (transfer tests)
             if getattr(a, 'legacy_pre', None):
                 opts['legacyPre'] = json.loads(a.legacy_pre)  # (0.4.0) legacy's pre-prep steps a policy seat keeps (env PRE_MODEL)
             if getattr(a, 'seat_plan', False):  # (0.4.0) the one-round-trip prep plan for the economy policy (env seatPlanEcon)
@@ -71,19 +73,19 @@ def run(a, policy=None):
     out = aggregate(configs, owner, stats, decisions, 'legacy' if a.legacy else 'rl')
     if any(s and 'plan' in s for s in stats):  # (0.4.0) seat plan: stop points and refreshes used per prep, per config
         for cfg in configs:
-            agg = {'plans': 0, 'stops': defaultdict(int), 'stopPreps': defaultdict(int), 'rerolls': defaultdict(int)}
+            agg = {'plans': 0, 'stops': defaultdict(int), 'stopPreps': defaultdict(int), 'rerolls': defaultdict(int), 'by': defaultdict(int)}
             for s, o in zip(stats, owner):
                 if o != cfg or not s or 'plan' not in s:
                     continue
                 p = s['plan']; agg['plans'] += p.get('plans', 0)
-                for k in ('stops', 'stopPreps', 'rerolls'):
+                for k in ('stops', 'stopPreps', 'rerolls', 'by'):
                     for kk, v in (p.get(k) or {}).items():
                         agg[k][kk] += v
             n = sum(agg['rerolls'].values()) or 1
             agg['rerolls'] = dict(sorted(((int(k), v) for k, v in agg['rerolls'].items())))
             agg['over8'] = sum(v for k, v in agg['rerolls'].items() if k > 8) / n
             agg['over12'] = sum(v for k, v in agg['rerolls'].items() if k > 12) / n
-            agg['stops'] = dict(agg['stops']); agg['stopPreps'] = dict(agg['stopPreps'])
+            agg['stops'] = dict(agg['stops']); agg['stopPreps'] = dict(agg['stopPreps']); agg['by'] = dict(sorted(agg['by'].items(), key=lambda x: -x[1]))
             out['configs'][cfg]['seatPlan'] = agg
     return out
 
@@ -282,6 +284,7 @@ if __name__ == '__main__':
     ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: which of legacy\'s pre-prep steps a policy seat keeps, e.g. {"self":false} (default commands, useCommand, self on; pager off)')
     ap.add_argument('--seat-plan', action='store_true', help='(0.4.0) one round trip per prep for the policy seats (env seatPlanEcon: prep-start view of the others, own refresh table and streams, stop points counted)')
     ap.add_argument('--seat-plan-refreshes', type=int, default=None, help='with --seat-plan: refresh-table rows per shop level (seatPlan.js default 12)')
+    ap.add_argument('--vocab-from', default=None, help="(0.4.0, transfer tests) encode with this version's vocabulary and dataId (env vocabFrom), e.g. a 二期下 model on --version act2autochess@V2_1")
     ap.add_argument('--allow-data-id', action='store_true', help="run a checkpoint whose dataId differs from the env's (a transfer test; the codes mean other things)")
     a = ap.parse_args()
     if a.version:
