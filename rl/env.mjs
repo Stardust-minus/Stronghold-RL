@@ -477,7 +477,8 @@ export class SPEnv {
     if (!ok.length) ok = nat.length ? nat : N.nations;
     const rng = mulberry32((slot.seed ^ Math.imul((Number(String(ps.playerId).split('_')[1]) || 0) + 1, 0x9E3779B1) ^ 0xA070) >>> 0);
     const rand = this.natPlan.assign === 'mix' && rng() < (this.natPlan.mixP ?? 0.5);
-    const P = rand ? ok[Math.floor(rng() * ok.length)] : (M_NATIONS.find((n) => ok.includes(n)) || ok[0]);
+    let P = rand ? ok[Math.floor(rng() * ok.length)] : (M_NATIONS.find((n) => ok.includes(n)) || ok[0]);
+    if (this.natPlan.forceP && ok.includes(this.natPlan.forceP) && !this.natTeach) P = this.natPlan.forceP; // (P2 diag) a forced plan nation for policy seats, when allowed
     const S = this._pairS(m, P) ?? ((N.secOf.get(P) || []).find((c) => !off || !off.has(c)) || null);
     taken.add(P);
     return { P, S };
