@@ -3,6 +3,7 @@
 //   node tools/rl/record.mjs --out data --tag s1 --matches 400 --seed 100000 [--envs 8]
 //     [--configs solo:NORMAL,...] [--humans random] [--rehearsal 0] [--obs 3|4] [--boss-rehearsal n] [--seat-plan 1|0]
 //     [--obs-ext '{"board":1,"hist":1}']  (A1: version 3 extension blocks, off by default)
+//     [--version <id>]  (0.4.0: the game version, shared/versions.js; default act2autochess = 二期下; or env SPRL_VERSION)
 // Writes <out>/<dataId>/<tag>.bin (fixed records), <tag>.terms.jsonl (trajectory ends) and <tag>.meta.json.
 // Record: f16 obs[D] · u8 mask bits[ceil(A/8)] · u8 action · u8 kind · u16 0 · u32 traj · f32 reward (since the
 // trajectory's previous record: it belongs to the previous transition) — little endian, no padding beyond that.
@@ -53,7 +54,7 @@ fd = openSync(`${dir}/${tag}.bin`, 'w');
 env.reset();
 flush(); closeSync(fd);
 writeFileSync(`${dir}/${tag}.terms.jsonl`, termLines.join('\n') + '\n');
-const meta = { tag, dataId: spec.dataId, D, A, maskBytes: MB, recordBytes: REC, aux: !!AUX, samples, terms, matches: env.stats.matches, configs: spec.configs,
+const meta = { tag, ...(spec.gameVersion ? { gameVersion: spec.gameVersion } : {}), dataId: spec.dataId, D, A, maskBytes: MB, recordBytes: REC, aux: !!AUX, samples, terms, matches: env.stats.matches, configs: spec.configs,
   seed, envs, seconds: +((performance.now() - t0) / 1000).toFixed(1), errors: env.stats.errors, failed: env.stats.failed,
   teacher: env.stats.teacher, summary: env.summary(), spec };
 writeFileSync(`${dir}/${tag}.meta.json`, JSON.stringify(meta));

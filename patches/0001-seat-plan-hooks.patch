@@ -1,12 +1,12 @@
 diff --git a/server/match/choices.js b/server/match/choices.js
-index 0642589..c360639 100644
+index 06425897..5f2c6eae 100644
 --- a/server/match/choices.js
 +++ b/server/match/choices.js
 @@ -62,6 +62,7 @@
  //   cards with `team: true` apply to the picker AND every alive teammate ("若存在其他队友则他们也获得").
  
  import { weightedPick } from './waves.js';
-+import { seatPlanOf, deferForeign } from './seatPlan.js';
++import { seatPlanOf, deferForeign, seatPlanStop } from './seatPlan.js';
  import { PLUGIN_GAIN_COUNT_MAX } from '../../shared/plugins/limits.js';
  
  export const FAMILY_NAMES = { bounty: '悬赏决策', supply: '道具补给', shop: '机密商店', tactic: '战术决策' }; // i18n-ignore: = choices.json families (the client shows the localized record)
@@ -23,7 +23,7 @@ index 0642589..c360639 100644
 -    m.dispatch(p, 'onChoicePick', ev, { skipKey: key });
 -    p.recompute();
 +    // a teammate planning its prep (seatPlan.js, model-AI seats only) gets the card when its plan ends
-+    if (p !== ps && deferForeign(p, () => { if (p.alive) applyCardTo(m, ps, p, card); })) continue;
++    if (p !== ps && deferForeign(p, () => { if (p.alive) applyCardTo(m, ps, p, card); }, `teamCard:${card.id || ''}`)) continue;
 +    applyCardTo(m, ps, p, card);
    }
  }
@@ -48,7 +48,7 @@ index 0642589..c360639 100644
          const hasBond = (cid) => { const c = pgd.chess(cid); return !!(c && Array.isArray(c.bonds) && c.bonds.includes(bs.bond)); };
          const gain = Math.min(PLUGIN_GAIN_COUNT_MAX, count);
 +        const plan = seatPlanOf(ps), grantRng = plan ? plan.meta : m.rngMeta; // a model-AI seat's plan (seatPlan.js): its meta stream, a stop point
-+        if (plan && gain > 0) plan.stops.pool++;
++        if (plan && gain > 0) seatPlanStop(plan, 'pool', `choice:${card.id || card.family || ''}`);
          for (let i = 0; i < gain; i++) {
            const extra = typeof ps.diyStockEntries === 'function' ? ps.diyStockEntries() : null;
 -          const id = ps.pool.roll(m.rngMeta, { maxTier: Math.max(1, ps.shop.level), filter: hasBond, extra })
@@ -59,18 +59,18 @@ index 0642589..c360639 100644
          }
          handled = true;
 diff --git a/server/match/effectsMeta.js b/server/match/effectsMeta.js
-index ff1afb1..cc91dcb 100644
+index 222497ed..99723885 100644
 --- a/server/match/effectsMeta.js
 +++ b/server/match/effectsMeta.js
 @@ -40,6 +40,7 @@
  // (onRoundStart, EffectDispatcher.dispatchEliminated: 信标's gift — GitHub #86).
  
  import { dispatchOperatorTraits, operatorTraitHandler } from './operatorTraits.js';
-+import { seatPlanOf, deferForeign } from './seatPlan.js';
++import { seatPlanOf, deferForeign, seatPlanStop } from './seatPlan.js';
  import { itemKey } from './gamedata.js';
  import { boardOrder, parseKey, tileKey } from './board.js';
  import { pieceBonds as bondsOfPiece } from './bondsMeta.js';
-@@ -526,13 +527,32 @@ function grantSpeaker(gd, source) {
+@@ -528,13 +529,32 @@ function grantSpeaker(gd, source) {
   * @param {string} hook
   * @param {object|null} [ev] the event being dispatched (onPrice: ctx.modifyPrice / ctx.setPrice edit ev.price)
   */
@@ -88,7 +88,7 @@ index ff1afb1..cc91dcb 100644
 +  return new Proxy(c, { get(t, k) {
 +    const v = t[k];
 +    if (typeof v !== 'function' || !WRITES.has(k)) return v;
-+    return (...args) => { if (!deferForeign(p, () => v.apply(t, args))) return v.apply(t, args); return null; };
++    return (...args) => { if (!deferForeign(p, () => v.apply(t, args), `${k}:${source?.key || source?.kind || ''}`)) return v.apply(t, args); return null; };
 +  } });
 +}
 +
@@ -106,20 +106,20 @@ index ff1afb1..cc91dcb 100644
    const view = (p) => (p ? ps.pieceView(p) : null);
    // the piece whose per-round counters a handler reads: an owned one, or the handler's own source copy that a merge
    // consumed during this refresh dispatch — it still witnessed the refresh (EffectDispatcher._garrisons, GitHub #627)
-@@ -675,6 +695,7 @@ export function makeCtx(m, ps, source, hook, ev = null, preview = null) {
+@@ -710,6 +730,7 @@ export function makeCtx(m, ps, source, hook, ev = null, preview = null) {
       * bonds are read through the player's data view (a slotted slot: its operator's).
       */
      rollChess: (opts = {}) => {
-+      if (plan) plan.stops.pool++; // a shared-pool draw: a stop point of the seat's plan
++      if (plan) seatPlanStop(plan, 'pool', `rollChess:${source?.key || source?.kind || ''}`); // a shared-pool draw: a stop point of the seat's plan
        const f = (id) => {
          if (opts.bond) { const c = gd.chess(id); if (!c || !Array.isArray(c.bonds) || !c.bonds.includes(opts.bond)) return false; }
          return typeof opts.filter === 'function' ? !!opts.filter(id) : true;
-@@ -689,12 +710,12 @@ export function makeCtx(m, ps, source, hook, ev = null, preview = null) {
+@@ -735,12 +756,12 @@ export function makeCtx(m, ps, source, hook, ev = null, preview = null) {
       * Roll a choices.json pool: equip pools → { kind: 'item', id }; chess pools (items / weighted / shopEligible with
       * tier, minTier, bond, golden) → { kind: 'chess', id, golden } (a pool chess needs a free copy). null when empty.
       */
 -    rollPool: (poolId, opts = {}) => rolls.rollPool(poolId, {
-+    rollPool: (poolId, opts = {}) => (plan && plan.stops.pool++, rolls.rollPool(poolId, {
++    rollPool: (poolId, opts = {}) => (plan && seatPlanStop(plan, 'pool', `rollPool:${poolId}:${source?.key || source?.kind || ''}`), rolls.rollPool(poolId, {
        shopLevel: ps.shop.level,
        // a shared-pool draw also takes the player's 自选 stock, its bonds read through the player's view (rollChess)
        extra: typeof ps.diyStockEntries === 'function' ? ps.diyStockEntries() : null, chessOf: (id) => gd.chess(id),
@@ -129,7 +129,7 @@ index ff1afb1..cc91dcb 100644
      /**
       * Run another owned chess's 特质 of `eventType` now (SERVER_GAIN / SERVER_PREP_START / SERVER_PREP_FIN /
       * SERVER_CHESS_SOLD / SERVER_REFRESH_SHOP). opts.asUid: run them as if they belonged to that piece. Returns the
-@@ -798,8 +819,8 @@ export function makeCtx(m, ps, source, hook, ev = null, preview = null) {
+@@ -861,8 +882,8 @@ export function makeCtx(m, ps, source, hook, ev = null, preview = null) {
      },
  
      // ---- team
@@ -141,28 +141,28 @@ index ff1afb1..cc91dcb 100644
    if (!preview) return ctx;
    const forPlayer = (p) => makeCtx(m, preview.players.get(p.playerId) || p, source, hook, null, preview);
 diff --git a/server/match/player/acquire.js b/server/match/player/acquire.js
-index 11ca94d..19abd5b 100644
+index 6a023ce7..74b2e543 100644
 --- a/server/match/player/acquire.js
 +++ b/server/match/player/acquire.js
-@@ -6,6 +6,7 @@
+@@ -7,6 +7,7 @@
  // the player state).
  
  import { hasTraitFor } from '../operatorTraits.js';
-+import { seatPlanOf, seatPlanOffer } from '../seatPlan.js';
++import { seatPlanOf, seatPlanOffer, seatPlanStop } from '../seatPlan.js';
  import { pieceDir, parseDir, mergeTile } from '../board.js';
  import { MAX_OFFER_SLOTS } from './common.js';
  import { onMerge } from '../botEmotes.js';
-@@ -204,12 +205,17 @@ export class PlayerAcquire {
+@@ -228,12 +229,17 @@ export class PlayerAcquire {
      const t = Number.isInteger(tier) ? tier : Math.min(this.shop.level + ro.tierOffset, ro.maxTier);
      // an offer never shows one operator twice, whoever built the list (user playtest #6 item 19)
-     let list = Array.isArray(ids) ? [...new Set(ids)].filter((id) => this.gd.chess(id)) : null;
+     let list = Array.isArray(ids) ? [...new Set(ids)].filter((id) => this.gd.chess(id) && !this.m.chessExcluded(this.gd.chess(id))) : null;
 +    if (!list) list = seatPlanOffer(this, t); // a model-AI seat's planned offer (seatPlan.js); null for every other seat
      if (!list) {
        list = [];
        const fresh = (id) => !list.includes(id);
 +      // a model-AI seat past its offer table: its own stream, and a stop point (the device cannot see the pool)
 +      const plan = seatPlanOf(this);
-+      if (plan) plan.stops.offer++;
++      if (plan) seatPlanStop(plan, 'offer', `${source}:T${t}`);
 +      const offerRng = plan ? plan.shop : this.m.rngShop;
        for (let i = 0; i < ro.count; i++) { // loop-cap: rewardOffer().count ≤ MAX_OFFER_SLOTS
          let id = null;
@@ -172,18 +172,18 @@ index 11ca94d..19abd5b 100644
        }
      }
 diff --git a/server/match/player/economy.js b/server/match/player/economy.js
-index e718777..810436d 100644
+index 653df066..77652fdb 100644
 --- a/server/match/player/economy.js
 +++ b/server/match/player/economy.js
-@@ -9,6 +9,7 @@ import { ruleOption } from '../../../shared/plugins/rules.js';
- import { freeSlot } from '../board.js';
+@@ -10,6 +10,7 @@ import { freeSlot } from '../board.js';
  import { computeBonds } from '../bondsMeta.js';
  import { OK, fail } from './common.js';
+ import { syncCommand } from '../bandCommands.js';
 +import { seatPlanReroll } from '../seatPlan.js';
  
  export class PlayerEconomy {
    addFunds(n, { reason = '' } = {}) {
-@@ -67,13 +68,13 @@ export class PlayerEconomy {
+@@ -69,13 +70,13 @@ export class PlayerEconomy {
      return Number.isFinite(p) ? Math.max(0, Math.round(p)) : slot.basePrice;
    }
  
@@ -200,7 +200,7 @@ index e718777..810436d 100644
      // startRound rolls the shop before recompute, so the cached this.bonds can be one round behind.
      // bondBias therefore calls computeBonds at the roll (no rng). The official rule passes null and
      // does not call it, so the shop's rng stays today's two draws.
-@@ -83,7 +84,7 @@ export class PlayerEconomy {
+@@ -85,7 +86,7 @@ export class PlayerEconomy {
        bias = new Set();
        for (const [id, st] of Object.entries(bonds)) if (st && st.active) bias.add(id);
      }
@@ -209,7 +209,7 @@ index e718777..810436d 100644
      return id ? { kind: 'item', id, basePrice: this.gd.itemPrice(id), frozen: false, sold: false } : null;
    }
  
-@@ -93,6 +94,8 @@ export class PlayerEconomy {
+@@ -95,6 +96,8 @@ export class PlayerEconomy {
     */
    rollShop({ keepFrozen = false } = {}) {
      if (this._consumeTestShop()) return;
@@ -218,12 +218,30 @@ index e718777..810436d 100644
      const { chess: nChess, item: nItem } = this.gd.shopSlots(this.shop.level);
      const old = this.shop.slots;
      const layout = this.shop.layout || { chess: old.length, item: 0 };
+@@ -122,7 +125,7 @@ export class PlayerEconomy {
+    * bond. The charge is consumed even when the filtered roll comes back empty. A queued test shop returns before this
+    * (rollShop), so it does not spend a charge. Frozen kept slots are not replaced.
+    */
+-  _applyBondRefresh(fresh, nChess) {
++  _applyBondRefresh(fresh, nChess, rng = this.m.rngShop) {
+     const jobs = this.shop.bondRefresh;
+     if (!Array.isArray(jobs) || !jobs.length) return;
+     const job = jobs.shift();
+@@ -142,7 +145,7 @@ export class PlayerEconomy {
+       const cur = this.shop.slots[i];
+       if (cur && cur.frozen) continue;
+       if (hasBond(cur)) continue;
+-      const id = this.pool.roll(this.m.rngShop, {
++      const id = this.pool.roll(rng, {
+         maxTier: this.shop.level,
+         filter: (cid) => {
+           const rec = this.gd.chess(cid);
 diff --git a/server/match/seatPlan.js b/server/match/seatPlan.js
 new file mode 100644
-index 0000000..1737522
+index 00000000..808e21de
 --- /dev/null
 +++ b/server/match/seatPlan.js
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,136 @@
 +// server/match/seatPlan.js — the one-round-trip prep plan of a model-AI seat (the AI model plan: client inference; the RL
 +// environment tools/rl/env.mjs simulates the same rules). Gated: only a PlayerState whose `_seatPlan` is set (beginSeatPlan)
 +// behaves differently; legacy bots, humans and golden replays never set it, so their rng streams are untouched.
@@ -244,6 +262,14 @@ index 0000000..1737522
 +import { createRng, deriveSeed } from '../sim/rng.js';
 +
 +export const SEAT_PLAN_REFRESHES = 12, SEAT_PLAN_LEVELS = 3, SEAT_PLAN_OFFERS = 6;
++
++/** Count a stop point of kind `kind` (pool / offer / table / foreign) caused by `by` (an effect key; diagnostics: p.by). */
++export function seatPlanStop(p, kind, by = '') {
++  if (!p) return;
++  p.stops[kind]++;
++  const k = `${kind}:${by || '?'}`;
++  p.by[k] = (p.by[k] || 0) + 1;
++}
 +
 +/** The seat's plan for the current round, or null (none, or left over from an earlier round). */
 +export function seatPlanOf(ps) {
@@ -281,24 +307,29 @@ index 0000000..1737522
 +  return rows[k].slice();
 +}
 +
-+/** Start the seat's plan for this prep: the refresh and offer tables and its meta stream. */
-+export function beginSeatPlan(m, ps) {
++/**
++ * Start the seat's plan for this prep: the refresh and offer tables and its meta stream. opts (tools/rl, table-size
++ * studies): refreshes per level (default SEAT_PLAN_REFRESHES), offers per tier (default SEAT_PLAN_OFFERS).
++ */
++export function beginSeatPlan(m, ps, opts = {}) {
++  const nRef = Number.isInteger(opts?.refreshes) && opts.refreshes >= 0 && opts.refreshes <= 64 ? opts.refreshes : SEAT_PLAN_REFRESHES;
++  const nOff = Number.isInteger(opts?.offers) && opts.offers >= 0 && opts.offers <= 64 ? opts.offers : SEAT_PLAN_OFFERS;
 +  const shop = createRng(deriveSeed(m.seed, `aiShop:${ps.playerId}:${m.round}`));
 +  const L0 = ps.shop.level, maxL = Number.isInteger(ps.gd.maxShopLevel) ? ps.gd.maxShopLevel : L0;
 +  const table = new Map();
-+  for (let L = L0; L <= Math.min(maxL, L0 + SEAT_PLAN_LEVELS - 1); L++) { // loop-cap: SEAT_PLAN_LEVELS levels × SEAT_PLAN_REFRESHES rolls
++  for (let L = L0; L <= Math.min(maxL, L0 + SEAT_PLAN_LEVELS - 1); L++) { // loop-cap: SEAT_PLAN_LEVELS levels × nRef rolls (≤ 64)
 +    const rows = [];
-+    for (let k = 0; k < SEAT_PLAN_REFRESHES; k++) rows.push(rollLayout(ps, L, shop));
++    for (let k = 0; k < nRef; k++) rows.push(rollLayout(ps, L, shop));
 +    table.set(L, rows);
 +  }
 +  const ro = ps.gd.rewardOffer(), offers = new Map();
-+  for (let T = 1; T <= ro.maxTier; T++) { // loop-cap: reward tiers × SEAT_PLAN_OFFERS offers
++  for (let T = 1; T <= ro.maxTier; T++) { // loop-cap: reward tiers × nOff offers (≤ 64)
 +    const rows = [];
-+    for (let j = 0; j < SEAT_PLAN_OFFERS; j++) rows.push(rollOffer(ps, T, ro.count, shop));
++    for (let j = 0; j < nOff; j++) rows.push(rollOffer(ps, T, ro.count, shop));
 +    offers.set(T, rows);
 +  }
 +  ps._seatPlan = { round: m.round, table, rerolls: new Map(), offers, offered: new Map(), shop, meta: createRng(deriveSeed(m.seed, `aiMeta:${ps.playerId}:${m.round}`)),
-+    stops: { pool: 0, offer: 0, table: 0, foreign: 0 }, foreign: [] };
++    stops: { pool: 0, offer: 0, table: 0, foreign: 0 }, by: {}, foreign: [] };
 +  return ps._seatPlan;
 +}
 +
@@ -308,14 +339,14 @@ index 0000000..1737522
 +  if (ps) ps._seatPlan = null;
 +  if (!p) return null;
 +  for (const fn of p.foreign.splice(0)) fn(); // loop-cap: effects queued during one prep
-+  return p.stops;
++  return { ...p.stops, by: p.by };
 +}
 +
 +/** Hold `fn` (another player's effect on `ps`) while ps's plan is open; false = no plan: run it now. */
-+export function deferForeign(ps, fn) {
++export function deferForeign(ps, fn, by = '') {
 +  const p = seatPlanOf(ps);
 +  if (!p) return false;
-+  p.stops.foreign++; p.foreign.push(fn);
++  seatPlanStop(p, 'foreign', by); p.foreign.push(fn);
 +  return true;
 +}
 +
@@ -333,9 +364,17 @@ index 0000000..1737522
 +  const L = ps.shop.level, rows = p.table.get(L), k = p.rerolls.get(L) || 0;
 +  p.rerolls.set(L, k + 1);
 +  let roll = rows && k < rows.length ? rows[k] : null;
-+  if (!roll) { p.stops.table++; roll = rollLayout(ps, ps.shop.level, p.shop); }
++  if (!roll) { seatPlanStop(p, 'table', `L${L}`); roll = rollLayout(ps, ps.shop.level, p.shop); }
 +  ps.shop.slots = roll.slots.map((s) => (s ? { ...s, frozen: ps.shop.frozen } : null));
 +  ps.shop.layout = { ...roll.layout };
++  // a pending special-refresh charge (规程 SERVER_GAIN_SPECIAL_REFRESH_BOND_CHAR, economy.js _applyBondRefresh): a
++  // filtered draw of the shared pool, so a stop point; it draws the seat's own stream, never m.rngShop
++  if (Array.isArray(ps.shop.bondRefresh) && ps.shop.bondRefresh.length) {
++    seatPlanStop(p, 'pool', `bondRefresh:${ps.shop.bondRefresh[0]?.bond || ''}`);
++    const nChess = ps.shop.layout.chess;
++    ps._applyBondRefresh(new Set(Array.from({ length: nChess }, (_, i) => i)), nChess, p.shop);
++    for (const s of ps.shop.slots) if (s) s.frozen = ps.shop.frozen;
++  }
 +  ps.dirty();
 +  return true;
 +}

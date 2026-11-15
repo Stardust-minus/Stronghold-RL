@@ -1,0 +1,37 @@
+diff --git a/server/match/bot.js b/server/match/bot.js
+index 51794b18..a6b014e6 100644
+--- a/server/match/bot.js
++++ b/server/match/bot.js
+@@ -2530,6 +2530,22 @@ export function* botPrepBeginSteps(m, ps, options = {}) {
+   return yield* LEGACY_PREP.prepBegin(m, ps, options);
+ }
+ 
++/**
++ * Training only (tools/rl of github.com/Stardust-minus/Stronghold-RL; never called by the server or legacy): the steps
++ * botPrepBeginSteps runs before legacy's prep — 规程 指令 drafts (autoPickCommands) and economy commands (botUseCommand),
++ * §37.75 the seat's own plan (selfPlan), §37.69 the 杰西卡 寻呼模块 (pagerUse) — each switchable, so a model-AI seat keeps
++ * the ones its policy does not decide. All on: botPrepBeginSteps' own prefix (the same calls in the same order).
++ */
++export function botPrepPreForTraining(m, ps, { commands = true, useCommand = true, self = true, pager = true, faHunt = true } = {}) {
++  // §37.67's Final Assault item hunt (faItemHunt in resolveTemp: sell the bench, buy / refresh damage items) is legacy
++  // procurement inside prepEnd: faHunt false switches it off for this seat (ps._noFaHunt, read by faHunts)
++  ps._noFaHunt = !faHunt;
++  if (commands) ps.autoPickCommands();
++  if (useCommand) botUseCommand(m, ps, false);
++  if (self) selfPlan(m, ps);
++  if (pager) pagerUse(m, ps);
++}
++
+ /** Prep routine, end: the rehearsed layout (when it beat the default plan), temp, a free hand slot, Ready. */
+ export function botPrepEnd(m, ps, job = null) {
+   runSteps(botPrepEndSteps(m, ps, job));
+@@ -4728,7 +4744,8 @@ function faModDps(rec, model, mod, T) {
+  * advisor plan's seat too — the hunt keeps the pieces the plan protects and the items it keeps.
+  */
+ function faHunts(m, ps) {
+-  return m.round === (ps?.gd || m.gd).bossRound && !!ps.isBot && !ps.autoplay;
++  // ps._noFaHunt: tools/rl model-AI seats whose procurement is the policy's (never set by the server or for legacy)
++  return m.round === (ps?.gd || m.gd).bossRound && !!ps.isBot && !ps.autoplay && !ps._noFaHunt;
+ }
+ /** A damage item obtained before the hunt waits for it. */
+ const faHuntDefers = (m, ps) => faHunts(m, ps) && ps._botFaHunt !== m.round;

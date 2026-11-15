@@ -9,10 +9,13 @@
 #     --reset    discard local changes in an existing checkout first (git reset --hard; removes tools/rl and the patch's new files)
 #     --npm      run `npm ci` in the checkout afterwards (the environment itself needs no npm packages; the game's tests do)
 #   env: GAME_REPO (clone URL), GAME_COMMIT (default: the commit the patches are made against)
+#   Pinned: game 0.4.0 master 17d15049 (二期下 default data + data/versions/: 二期上 act2autochess@V2_1, 规程·序列Ⅰ
+#   act3autochess@V3_1; rl/version.mjs picks one per process). The earlier pin 9d6a1b4e (v1.0.0's game) goes with this
+#   repository's master 340c047 and its own setup.sh / patches: `git worktree add <dir> 340c047 && <dir>/setup.sh <game dir>`.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GAME_REPO="${GAME_REPO:-https://github.com/Stardust-minus/Stronghold-Protocol.git}"
-GAME_COMMIT="${GAME_COMMIT:-9d6a1b4e75daf3f77fd00336a5d305d015efec12}"
+GAME_COMMIT="${GAME_COMMIT:-17d15049aac5e4ae62a6c8c767f4e2fc738121c2}"
 DEST="" RESET=0 NPM=0
 for a in "$@"; do
   case "$a" in

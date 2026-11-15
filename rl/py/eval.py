@@ -40,8 +40,23 @@ def run(a, policy=None):
                     **({'mateRehearsal': a.mate_rehearsal} if a.mate_rehearsal is not None else {}),
                     **({'humanProxy': json.loads(a.human_proxy)} if getattr(a, 'human_proxy', None) else {}),
                     **({'visibleOnly': True} if getattr(a, 'visible_only', False) else {}), **({'strictPreview': True} if getattr(a, 'strict_preview', False) else {})}
+            if getattr(a, 'version', None):
+                opts['version'] = a.version  # (0.4.0) the game version of every env process (tools/rl/version.mjs)
+            if getattr(a, 'vocab_from', None):
+                opts['vocabFrom'] = a.vocab_from  # (0.4.0) encode with another version's vocabulary (transfer tests)
+            if getattr(a, 'legacy_pre', None):
+                opts['legacyPre'] = json.loads(a.legacy_pre)  # (0.4.0) legacy's pre-prep steps a policy seat keeps (env PRE_MODEL)
+            if getattr(a, 'seat_plan', False):  # (0.4.0) the one-round-trip prep plan for the economy policy (env seatPlanEcon)
+                opts['seatPlanEcon'] = True
+                if getattr(a, 'seat_plan_refreshes', None) is not None:
+                    opts['seatPlanParts'] = {'refreshes': a.seat_plan_refreshes}
             opts.update({'mode': 'legacy'} if a.legacy else {'mode': 'teacher', 'enforce': True} if policy is None else {'mode': 'policy'})
             envs.append(NodeEnv(opts, node=a.node)); owner.append(cfg)
+    want = getattr(a, 'want_data_id', None)
+    if want and envs and envs[0].spec['dataId'] != want and not getattr(a, 'allow_data_id', False):
+        for e in envs:
+            e.close()
+        raise SystemExit(f"eval.py: the checkpoint's dataId {want} != this env's {envs[0].spec['dataId']} (game version / data changed; --allow-data-id to run anyway)")
     stats = [None] * len(envs)
     pool = AsyncPool(envs)
     pool.reset()
@@ -56,7 +71,24 @@ def run(a, policy=None):
             pool.step(i, policy(b, i) if getattr(policy, 'rec', False) else policy(b))
     for e in envs:
         e.close()
-    return aggregate(configs, owner, stats, decisions, 'legacy' if a.legacy else 'rl')
+    out = aggregate(configs, owner, stats, decisions, 'legacy' if a.legacy else 'rl')
+    if any(s and 'plan' in s for s in stats):  # (0.4.0) seat plan: stop points and refreshes used per prep, per config
+        for cfg in configs:
+            agg = {'plans': 0, 'stops': defaultdict(int), 'stopPreps': defaultdict(int), 'rerolls': defaultdict(int), 'by': defaultdict(int)}
+            for s, o in zip(stats, owner):
+                if o != cfg or not s or 'plan' not in s:
+                    continue
+                p = s['plan']; agg['plans'] += p.get('plans', 0)
+                for k in ('stops', 'stopPreps', 'rerolls', 'by'):
+                    for kk, v in (p.get(k) or {}).items():
+                        agg[k][kk] += v
+            n = sum(agg['rerolls'].values()) or 1
+            agg['rerolls'] = dict(sorted(((int(k), v) for k, v in agg['rerolls'].items())))
+            agg['over8'] = sum(v for k, v in agg['rerolls'].items() if k > 8) / n
+            agg['over12'] = sum(v for k, v in agg['rerolls'].items() if k > 12) / n
+            agg['stops'] = dict(agg['stops']); agg['stopPreps'] = dict(agg['stopPreps']); agg['by'] = dict(sorted(agg['by'].items(), key=lambda x: -x[1]))
+            out['configs'][cfg]['seatPlan'] = agg
+    return out
 
 
 def aggregate(configs, owner, stats, decisions, ai_role='rl'):
@@ -252,7 +284,15 @@ if __name__ == '__main__':
     ap.add_argument('--diag-log', action='store_true', help='(P2 diag) with --bond-log: bond strip, board / hand tiers, funds and layers by source, policy prep shop stats (env diagLog)')
     ap.add_argument('--diag-force', default=None, help='(P2 diag) env diagForce JSON: econ {bonds,n,until} | t2 {round,arm,bonds}; interventions, diagnostics only')
     ap.add_argument('--bounty-field', action='store_true', help="experiment: an RL seat's legacy layout models its own bounty spawns at normal rounds (env bountyField)")
+    ap.add_argument('--version', default=None, help="game version (shared/versions.js id): act2autochess (default, 二期下), act2autochess@V2_1 (二期上), act3autochess@V3_1 (规程·序列Ⅰ)")
+    ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: which of legacy\'s 0.4.0 steps a policy seat keeps, e.g. {"self":false} or {"faHunt":true} (default commands, useCommand on; self, pager, faHunt off)')
+    ap.add_argument('--seat-plan', action='store_true', help='(0.4.0) one round trip per prep for the policy seats (env seatPlanEcon: prep-start view of the others, own refresh table and streams, stop points counted)')
+    ap.add_argument('--seat-plan-refreshes', type=int, default=None, help='with --seat-plan: refresh-table rows per shop level (seatPlan.js default 12)')
+    ap.add_argument('--vocab-from', default=None, help="(0.4.0, transfer tests) encode with this version's vocabulary and dataId (env vocabFrom), e.g. a 二期下 model on --version act2autochess@V2_1")
+    ap.add_argument('--allow-data-id', action='store_true', help="run a checkpoint whose dataId differs from the env's (a transfer test; the codes mean other things)")
     a = ap.parse_args()
+    if a.version:
+        os.environ['SPRL_VERSION'] = a.version
     a.obs_version = int(os.environ.get('EVAL_OBS', '3'))  # teacher / legacy baselines: the env layout (4 = full control, one-round-trip plans)
     t0 = time.time()
     policy = None
@@ -266,6 +306,7 @@ if __name__ == '__main__':
         if hasattr(net, 'with_value'): net.with_value = False  # (A1) SPNet5: acting never needs the critic
         a.obs_version = 4 if 'tiles' in net.spec['blocks'] else 3 if 'bands' in net.spec['blocks'] else 2
         a.obs_ext = net.spec.get('ext')  # (A1) version 3 extension blocks of the checkpoint (None: off)
+        a.want_data_id = net.spec.get('dataId')  # (0.4.0) checked against the env's (its game version's vocabulary)
         gen = torch.Generator(device=dev); gen.manual_seed(1)
         rec = getattr(net, 'rnn', None) is not None  # (A3) a recurrent policy: per (env process, trajectory) state
         hst = {}; hz = np.zeros(getattr(net, 'state_size', 0), np.float32)
@@ -287,6 +328,8 @@ if __name__ == '__main__':
     r['seconds'] = round(time.time() - t0, 1)
     r['label'] = ('legacy-live' if a.legacy else 'teacher-enforce' if a.teacher else f'{a.ckpt} {"greedy" if a.greedy else "sampled"}') + f' rehearsal {a.rehearsal}'
     r['cpus'] = len(os.sched_getaffinity(0)); r['rehearsal'] = a.rehearsal; r['bossRehearsal'] = a.boss_rehearsal
+    if a.version:
+        r['version'] = a.version
     if a.boss_rehearsal is not None:
         r['label'] += f' boss {a.boss_rehearsal}'
     print(table(r, r['label']), flush=True)

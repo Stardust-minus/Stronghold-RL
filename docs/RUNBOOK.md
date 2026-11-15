@@ -23,7 +23,8 @@ repository's `.gitignore` patterns cover them.
 ```
 
 1. Clones `Stardust-minus/Stronghold-Protocol`, or reuses the clone at `[game dir]`.
-2. Checks out `9d6a1b4e` detached.
+2. Checks out `17d15049` (game 0.4.0) detached. The v1.0.0 models were trained on `9d6a1b4e`: that tree comes from this
+   repository's `340c047` and its own `setup.sh`.
 3. Replaces `tools/rl` with `rl/`.
 4. Applies `patches/*.patch` (`git apply --check` first).
 5. `--reset` discards local changes in an existing checkout first.
@@ -192,14 +193,19 @@ heads), `chrome_bench.mjs` (ms per decision under Chrome CPU throttling).
 
 ## 7. Updating the server patches
 
-Four patches, all against `9d6a1b4e`:
+Five patches, all against `17d15049` (game 0.4.0; the set of v1.0.0 was against `9d6a1b4e`):
 
 - `0001-seat-plan-hooks.patch`: `server/match/seatPlan.js` and gated hooks in `choices.js`, `effectsMeta.js`,
   `player/acquire.js` and `player/economy.js`;
 - `0002-visible-only-hooks.patch`: the strict-preview path of `bot.js` `fieldModel`, gated on `m._visibleOnly`;
 - `0003-placement-picker-oracle-hooks.patch`: training-only `bot.js` exports for the placement pickers and oracles;
 - `0004-label-xplace-proxy-hooks.patch`: the candidate pool, label seeds, placement exports, proxy buy noise / trade /
-  spendDown and the Ioleta force flag.
+  spendDown and the Ioleta force flag;
+- `0005-prep-pre-steps-export.patch`: `botPrepPreForTraining`, the steps 0.4.0's `botPrepBeginSteps` runs before legacy's
+  prep (指令 drafts and economy commands, the seat's own plan `selfPlan`, the 杰西卡 pager), each switchable. The env runs
+  them once per prep: all of them for the teacher, only the command steps for a policy seat (`env.mjs` PRE_MODEL,
+  option `legacyPre`); it also gates the Final Assault item hunt that 0.4.0's `resolveTemp` runs (off for a policy seat:
+  procurement).
 
 All hooks are gated on fields the server never sets. To refresh them against a newer game commit:
 

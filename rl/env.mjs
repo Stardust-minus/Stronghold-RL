@@ -3,13 +3,19 @@
 // (buy / sell / refresh / level / freeze / reward / personal choice) and the 机变 draft card; the unchanged legacy
 // planner places the lineup (rehearsal 0 or 1 in training), takes leftover rewards, resolves temp and readies.
 // A match with a decision pending runs no scheduler callback, so its virtual clock stands still until the policy acts.
+// Game version (11-15, port to game 0.4.0): one official version per process (version.mjs, imported first: SPRL_VERSION or
+// --version; default act2autochess = 二期下, unchanged); SPEnv({ version }) checks it, and the vocabulary / dataId follow
+// that version's data (spec.mjs buildVocab).
+import { RL_VERSION, versionData, checkVersion } from './version.mjs';
 import { performance } from 'node:perf_hooks';
 import { Names, summarize, actionLabel } from './describe.mjs';
 import { Match } from '../../server/match/Match.js';
 import { VirtualScheduler } from '../../server/match/scheduler.js';
-import { getData } from '../../server/data.js';
+import { DEFAULT_VERSION, officialModeId } from '../../shared/versions.js';
+import { loadData, versionDataDir, DATA_FILES, VERSION_DATA_FILES } from '../../server/data.js';
+import { GameData } from '../../server/match/gamedata.js';
 import { defineBotStrategy, LEGACY_BOT } from '../../server/match/botStrategyContract.js';
-import { xPlaceProblemForTraining as xPlaceProblemP, createBotPrepSteps, runSteps, layoutCandidatesForPicker, applyPlanForPicker, positionalCandidatesForTraining, layoutFeatures, rehearseCandidatesForTraining, candidatePoolForTraining, teacherSearchForTraining, oracleSigForTraining } from '../../server/match/bot.js';
+import { xPlaceProblemForTraining as xPlaceProblemP, createBotPrepSteps, botPrepPreForTraining, runSteps, layoutCandidatesForPicker, applyPlanForPicker, positionalCandidatesForTraining, layoutFeatures, rehearseCandidatesForTraining, candidatePoolForTraining, teacherSearchForTraining, oracleSigForTraining } from '../../server/match/bot.js';
 import { pieceDir as pieceDirP } from '../../server/match/board.js';
 import { appendFileSync as appendFileSyncP, writeFileSync as writeFileSyncP, existsSync as existsSyncP } from 'node:fs';
 import { PickerHead, pickerRow } from './picker.mjs';
@@ -38,10 +44,32 @@ const noop = () => {};
 // eslint-disable-next-line require-yield -- an empty step generator: the legacy step it replaces does nothing
 const none = function* () { return null; };
 const MAX_ECON = 40; // v4c: economy decisions per prep at most (MAX_PREP_ACTIONS of version 2)
+// (0.4.0: the advisor spend step is planSpendSteps)
 export const LAYOUT_ONLY = createBotPrepSteps({ takeOffers: noop, sellJunk: noop, buyLoopSteps: none, levelUp: noop,
-  advisorSpendSteps: none, spendDown: noop, maybeFreeze: noop });
+  planSpendSteps: none, spendDown: noop, maybeFreeze: noop });
 // Legacy procurement only (the teacher): everything before the first arrange.
 export const PROCURE_ONLY = createBotPrepSteps({ arrangeSteps: none, equipItems: noop });
+// 0.4.0's botPrepBeginSteps runs four steps before legacy's prep (createBotPrepSteps does not): 规程 指令 drafts
+// (autoPickCommands, a random pick on m.rngMeta) and economy commands (botUseCommand), §37.75 the seat's own plan (selfPlan:
+// its focus bond named as the plan's main — lineup weight, the members legacy keeps while arranging), §37.69 the solo 终极
+// 杰西卡 seat's 寻呼模块 (pagerUse: equip it, legacy takes the offer it makes). The env runs them once per prep at the seat's
+// first prep decision (bot.js botPrepPreForTraining), before the policy or the teacher acts, as production runs them
+// before legacy's shop. Which ones a seat keeps:
+//   PRE_LEGACY (the teacher's procurement, PROCURE_ONLY): all four — the teacher stays production legacy.
+//   PRE_MODEL (a policy seat; option legacyPre overrides): commands and economy commands yes (the policy has no command
+//     action; on 二期 no band has commands, so both are no-ops there), selfPlan no (it names legacy's own procurement focus
+//     as the plan's main: +30 buy weight, which a policy seat does not use, and as side effects +7.5 lineup weight and keep
+//     rules while arranging; v1.0.0 on 二期下 solo:ABYSS setting a: 0.674 with it, 0.702 without, paired +0.027 ± 0.018;
+//     off also keeps the seat as the policy was trained), pagerUse no (procurement: it equips the module to roll a
+//     same-bond offer and takes it, a reward decision of the policy; the item stays for legacy's equip step), and faHunt no:
+//     0.4.0's resolveTemp (prepEnd, so inside LAYOUT_ONLY) runs §37.67's Final Assault item hunt for every bot seat — it sells
+//     the bench and spends the funds on refreshes and damage items after the layout — which is procurement, the policy's
+//     (LAYOUT_ONLY = legacy with its procurement off). faHunt true gives it back (a recipe choice; measured in PORT/REPORT).
+//   PRE_NAT (natPlan.teacher 'nat', a route bot, not production legacy): commands only, so the BC teacher procures as before
+//     (its prepEnd keeps the hunt, as production's bots do).
+export const PRE_LEGACY = Object.freeze({ commands: true, useCommand: true, self: true, pager: true, faHunt: true });
+export const PRE_MODEL = Object.freeze({ commands: true, useCommand: true, self: false, pager: false, faHunt: false });
+export const PRE_NAT = Object.freeze({ commands: true, useCommand: true, self: false, pager: false, faHunt: true });
 
 // Rewards are mostly the team's (the owner's call of 2026-11-11: no learning to sacrifice a teammate): per decision,
 // round × (team share of rounds reached + own share) − lp × (team share of LP lost + own share) / starting LP; a win +win.
@@ -108,7 +136,8 @@ export function parseConfig(s) {
   const [mode, diff] = String(s).split(':');
   const solo = mode === 'solo';
   return { name: s, mode: solo ? 'solo' : 'coop', players: solo ? 1 : Math.max(1, Math.min(4, parseInt(mode.replace('coop', ''), 10) || 4)), // coop2l / coop4ai: the count before the suffix
-    difficulty: String(diff || 'NORMAL').toUpperCase() };
+    // a difficulty, or (0.4.0) an official mode id of the version's data (规程's solo ladder: solo:mode_single_12)
+    difficulty: /^mode_/.test(String(diff)) ? String(diff) : String(diff || 'NORMAL').toUpperCase() };
 }
 
 export class SPEnv {
@@ -133,7 +162,16 @@ export class SPEnv {
    *   something else) — the rules' effect at legacy's strength, before any policy is trained
    */
   constructor(o = {}) {
-    this.data = o.data || getData({ log: { warn() {}, error() {}, info() {} } });
+    // the game version (version.mjs): this process's; o.version, when given, must name it. Default: act2autochess (二期下)
+    this.version = checkVersion(o.version ?? null);
+    this.data = o.data || versionData();
+    // vocabFrom (0.4.0, off; transfer tests): encode with another version's vocabulary (codes and dataId), e.g. 二期上 matches
+    // for a 二期下 model (二期上's pieces / items / enemies / bands / bonds / bosses are all in 二期下's lists); the data is
+    // read from disk, never installed (the process plays its own version)
+    this.vocabGd = o.vocabFrom && o.vocabFrom !== this.version ? new GameData(loadData(versionDataDir(o.vocabFrom), { log: { warn() {}, error() {}, info() {} },
+      expected: o.vocabFrom === DEFAULT_VERSION ? DATA_FILES : VERSION_DATA_FILES })) : null;
+    // legacy's pre-prep steps a policy seat keeps (PRE_MODEL, above); o.legacyPre { commands, useCommand, self, pager, faHunt } overrides
+    this.legacyPre = Object.freeze({ ...PRE_MODEL, ...(o.legacyPre || {}) });
     this.envs = Math.max(1, o.envs | 0 || 8);
     this.setConfigs(o.configs || ['solo:NORMAL']);
     this.seed = Number.isFinite(o.seed) ? o.seed : 1;
@@ -200,8 +238,14 @@ export class SPEnv {
     // meta stream, and the draws a device cannot reproduce are counted stop points. A boss-round pair of two policy seats
     // plans L first; R sees L's planned board.
     this.full = this.obsVersion >= 4;
-    this.seatPlan = this.full && o.seatPlan !== false;
-    this.seatPlanParts = o.seatPlanParts || {}; // ablations: { table, offers, meta } (all on by default)
+    // (0.4.0 port, off by default) seatPlanEcon: the same one-round-trip plan for the version 3 economy policy (the deploy
+    // plan of 11-15: the server sends the AI seats' prep-start state and pre-drawn refreshes, the device plays the prep):
+    // its view of the other seats is their prep-start view, its rerolls show its refresh table, its effects draw its own
+    // stream, a draw the device cannot reproduce is a stop point; the plan ends at the policy's END (then legacy and the
+    // pickers place, as before). planStats.rerolls = preps by refreshes used (over the table: a stop).
+    this.seatPlanEcon = !!o.seatPlanEcon && !this.full;
+    this.seatPlan = (this.full && o.seatPlan !== false) || this.seatPlanEcon;
+    this.seatPlanParts = o.seatPlanParts || {}; // { refreshes, offers } table sizes per level / tier (seatPlan.js defaults 12 / 6)
     // placement labels (version 4 teacher): a prep's samples are held until its end, then each MOVE sample gets the set of
     // owned rows legacy still moves in this prep (u32 `aux`, for a set-valued loss) and each tile sample the selected
     // piece's FINAL tile / facing (or the hand) when that is legal there — legacy's staging moves leave the targets
@@ -337,11 +381,24 @@ export class SPEnv {
   }
 
   setConfigs(list) {
-    this.configs = list.map((c) => (typeof c === 'string' ? { ...parseConfig(c), w: 1 } : { ...parseConfig(c.name), w: c.w ?? 1 }));
+    this.configs = list.map((c) => this._modeOf(typeof c === 'string' ? { ...parseConfig(c), w: 1 } : { ...parseConfig(c.name), w: c.w ?? 1 }));
     this.cw = this.configs.reduce((s, c) => s + c.w, 0);
   }
 
-  spec() { return { ...this._encSpec(), reward: this.R, configs: this.configs.map((c) => c.name), termWidth: this.termWidth,
+  /**
+   * (0.4.0) The official mode of a config on this version's data: a non-default version, or a mode id named in the config
+   * (solo:mode_single_12), gets cfg.modeId (shared/versions.js officialModeId: 规程's solo ladder → the first 规程等级 of that
+   * difficulty) and cfg.difficulty = that mode's difficulty. The default version with a plain difficulty: no modeId, the
+   * Match derives it as before.
+   */
+  _modeOf(cfg) {
+    if (this.version === DEFAULT_VERSION && !/^mode_/.test(cfg.difficulty)) return cfg;
+    const modeId = officialModeId(this.data.config, cfg.mode, cfg.difficulty);
+    if (!modeId) throw new RangeError(`${cfg.name}: no ${cfg.mode} mode ${cfg.difficulty} in ${this.version}`);
+    return { ...cfg, modeId, difficulty: String(this.data.config.modes[modeId].difficulty) };
+  }
+
+  spec() { return { ...this._encSpec(), reward: this.R, ...(this.version !== DEFAULT_VERSION ? { gameVersion: this.version } : {}), configs: this.configs.map((c) => c.name), termWidth: this.termWidth,
     ...(this.rewardV === 2 ? { rewardV: 2, r2: this.R2 } : {}) }; }
 
   /** The encoder's spec, plus the appended 'plan' block when natPlan is on. */
@@ -726,10 +783,11 @@ export class SPEnv {
         }
         if (!ps.isBot || !slot.rl.has(ps.playerId) || (d.kind !== 'prep' && d.kind !== 'card')) return false;
         if (env.mode === 'teacher') return env._teach(slot, ps, d);
+        if (d.kind === 'prep') botPrepPreForTraining(m, ps, env.legacyPre); // 0.4.0 legacy's pre-prep steps (PRE_MODEL above)
         const dec = { slot, ps, d, kind: d.kind, actions: 0, freezes: 0, own: null, owned: null,
           startUids: new Set(ps.allChess().map((p) => p.uid)), soldBases: new Set(), cache: {},
           sel: -1, selUid: null, pubSnap: null, mateSnap: undefined, planned: false, opened: false };
-        if (env.full && d.kind === 'prep' && env._bossWaitsForL(slot, ps)) { slot.deferredPrep.push(dec); env.planStats.bossDeferred++; return true; }
+        if ((env.full || env.seatPlanEcon) && d.kind === 'prep' && env._bossWaitsForL(slot, ps)) { slot.deferredPrep.push(dec); env.planStats.bossDeferred++; return true; }
         slot.pending.push(dec);
         return true;
       },
@@ -778,13 +836,15 @@ export class SPEnv {
       this.snapStats.collected++;
     } : null;
     slot.collectRng = mulberry32((seed ^ 0x51A9) >>> 0);
+    const modeId = snap ? snap.doc.modeId : cfg.modeId; // (0.4.0) absent for the default version's plain difficulties
     slot.m = new Match({ roomCode: 'RL', mode: snap ? snap.doc.mode : cfg.mode, difficulty: snap ? snap.doc.difficulty : cfg.difficulty,
+      ...(modeId ? { modeId } : {}), ...(this.version !== DEFAULT_VERSION ? { version: this.version } : {}),
       seats: snap ? snap.doc.seats : seats, seed, data: this.data, scheduler: sched, ...(onCheckpoint ? { onCheckpoint } : {}),
       ...(this.experimental && cfg.mode !== 'solo' ? { experimental: { revivalEnabled: false, disableSharedPool: false, ...this.experimental } } : {}),
       botRehearsal: this.rehearsal, botStrategy: strategy, log, send: () => true, broadcast: () => {},
       onEnd: (s) => { slot.summary = s; slot.ended = true; } });
     if (this.humanProxy) this.humanProxy.setup(slot);
-    if (!this.encoder) this.encoder = new Encoder(slot.m.gd, { version: this.obsVersion, ...(this.obsExt ? { ext: this.obsExt } : {}) });
+    if (!this.encoder) this.encoder = new Encoder(slot.m.gd, { vocabGd: this.vocabGd, version: this.obsVersion, ...(this.obsExt ? { ext: this.obsExt } : {}) });
     if (this.bountyAware) slot.m._bountyAware = new Set(slot.rl);
     if (slot.recipeSeat.size) { const rs = this.recipeSeats.recipes, mm = slot.m;
       mm.externalAI = { config: { mode: 'recipe' }, observe() {}, close() {}, planFor: (q) => { const k = slot.recipeSeat.get(q.playerId); return k ? recipePlan(mm, q, rs[k - 1]) : null; } }; }
@@ -1148,7 +1208,7 @@ export class SPEnv {
     } catch { qx = null; }
     let ext = null;
     if (P.ext) { // (code-P8) p4-style spatial fields: the v3 + ext.board observation and each candidate's board slice (Encoder.boardSlice)
-      if (!P.enc) { P.enc = new Encoder(m.gd, { version: 3, ext: { board: true } }); const sp = `${P.dir}/spec.json`; if (!existsSyncP(sp)) writeFileSyncP(sp, JSON.stringify(P.enc.spec())); }
+      if (!P.enc) { P.enc = new Encoder(m.gd, { vocabGd: this.vocabGd, version: 3, ext: { board: true } }); const sp = `${P.dir}/spec.json`; if (!existsSyncP(sp)) writeFileSyncP(sp, JSON.stringify(P.enc.spec())); }
       const E = P.enc, ob2 = new Float32Array(E.dim), mk2 = new Uint8Array(E.A);
       E.encode(m, ps, { kind: 'prep', actions: 0, freezes: 0, lp0: s.lp0, humans: slot.humans, rules: this.rules, cache: {} }, ob2, mk2);
       const sparse = (a) => { const i = [], v = []; for (let k = 0; k < a.length; k++) if (a[k] !== 0) { i.push(k); v.push(+a[k].toFixed(4)); } return { i, v }; };
@@ -1197,7 +1257,7 @@ export class SPEnv {
       for (let j = 1; j < sc.length; j++) { const x = sc[j], y = sc[best]; if (!x || x.leaks > sc[0].leaks) continue; if (sum(x) > sum(y) || (sum(x) === sum(y) && x.kills > y.kills)) best = j; }
     }
     if (P.dir) {
-      if (!P.enc) { P.enc = new Encoder(m.gd, { version: 3, ext: { board: true } }); const sp = `${P.dir}/spec.json`; if (!existsSyncP(sp)) writeFileSyncP(sp, JSON.stringify(P.enc.spec())); }
+      if (!P.enc) { P.enc = new Encoder(m.gd, { vocabGd: this.vocabGd, version: 3, ext: { board: true } }); const sp = `${P.dir}/spec.json`; if (!existsSyncP(sp)) writeFileSyncP(sp, JSON.stringify(P.enc.spec())); }
       const E = P.enc, s = this._seat(slot, ps), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
       E.encode(m, ps, { kind: 'prep', actions: 0, freezes: 0, lp0: s.lp0, humans: slot.humans, rules: this.rules, cache: {} }, ob, mk);
       const sparse = (a, base = 0) => { const i = [], v = []; for (let q = 0; q < a.length; q++) if (a[q] !== 0) { i.push(q + base); v.push(+a[q].toFixed(4)); } return { i, v }; };
@@ -1228,7 +1288,7 @@ export class SPEnv {
     try {
       const C = P.pool ? candidatePoolForTraining(m, ps, { K: P.K, tmpl: P.tmpl, prev: slot.prevPlace?.get(ps.playerId), edits: P.edits, max: P.max }) : layoutCandidatesForPicker(m, ps, P.K);
       if (!C || C.cands.length < 2) { S.single++; return; }
-      const s = this._seat(slot, ps), E = (P.enc ||= new Encoder(m.gd, { version: 3, ext: { board: true } })), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
+      const s = this._seat(slot, ps), E = (P.enc ||= new Encoder(m.gd, { vocabGd: this.vocabGd, version: 3, ext: { board: true } })), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
       E.encode(m, ps, { kind: 'prep', actions: 0, freezes: 0, lp0: s.lp0, humans: slot.humans, rules: this.rules, cache: {} }, ob, mk);
       const out = C.cands.map((plan) => {
         const pl = new Map(); for (const p of C.chosen) { const k = plan.get(p.uid); if (k) pl.set(p.uid, [k, plan.dirs?.get(p.uid) ?? 'RIGHT']); }
@@ -1245,7 +1305,7 @@ export class SPEnv {
 
   /** (code-P9) bossSpatial: the spatial boss picker's output per candidate of C (see the constructor); called from XPlacer._pick. */
   _bossSpatialScores(m, ps, slot, C) {
-    const P = this.bspatial, s = this._seat(slot, ps), E = (P.enc ||= new Encoder(m.gd, { version: 3, ext: { board: true } })), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
+    const P = this.bspatial, s = this._seat(slot, ps), E = (P.enc ||= new Encoder(m.gd, { vocabGd: this.vocabGd, version: 3, ext: { board: true } })), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
     E.encode(m, ps, { kind: 'prep', actions: 0, freezes: 0, lp0: s.lp0, humans: slot.humans, rules: this.rules, cache: {} }, ob, mk);
     return C.cands.map((plan) => {
       const pl = new Map(); for (const p of C.chosen) { const k = plan.get(p.uid); if (k) pl.set(p.uid, [k, plan.dirs?.get(p.uid) ?? 'RIGHT']); }
@@ -1878,12 +1938,13 @@ export class SPEnv {
       const te0 = this.timing ? performance.now() : 0;
       const newUids = dec.startUids ? new Set(ps.allChess().map((p) => p.uid).filter((u) => !dec.startUids.has(u))) : null;
       const aiPicks = dec.kind === 'band' ? new Set([...m.players.keys()].filter((pid) => !slot.humans.has(pid) && m.draft?.picks?.[pid])) : null;
-      if (this.full && dec.kind !== 'band' && dec.kind !== 'card' && !dec.opened) this._openPlan(dec);
+      if ((this.full || this.seatPlanEcon) && dec.kind !== 'band' && dec.kind !== 'card' && !dec.opened) this._openPlan(dec);
       if (this.infoGuard) { this._guardRefresh(slot); m._rlPath = ps.playerId; m._rlPhase = 'enc'; }
       const r = this.encoder.encode(m, ps, { kind: dec.kind, actions: dec.actions, freezes: dec.freezes, lp0: s.lp0, humans: slot.humans, visibleOnly: this.visibleOnly, strictPreview: this.strictPreview,
         rules: this.rules, newUids, soldBases: dec.soldBases, cache: dec.cache || {}, aiPicks, ...(this.obsExt?.hist ? { hist: this._histSeen(slot, ps) } : {}),
         ...(this.full ? { sel: dec.sel, pubSnap: dec.pubSnap, ...(dec.mateSnap !== undefined ? { mateSnap: dec.mateSnap } : {}),
-          planned: dec.planned, rerolls: seatPlanRerolls(ps) } : {}) },
+          planned: dec.planned, rerolls: seatPlanRerolls(ps) } : {}),
+        ...(this.seatPlanEcon ? { pubSnap: dec.pubSnap, ...(dec.mateSnap !== undefined ? { mateSnap: dec.mateSnap } : {}) } : {}) },
         this.obs.subarray(k * D, (k + 1) * D), this.mask.subarray(k * A, (k + 1) * A));
       dec.own = r.own; dec.owned = r.owned;
       if (this.diagForce?.econ && dec.kind === 'prep') { // (P2 diag) the held economy pair cannot be sold: its SELL rows are masked
@@ -2010,8 +2071,11 @@ export class SPEnv {
   _endPlan(dec) { dec.planned = false; this._closePlan(dec.ps); }
 
   _closePlan(ps) {
+    const used = seatPlanOf(ps) ? seatPlanRerolls(ps) : null;
     const st = endSeatPlan(ps);
     if (!st) return;
+    if (used !== null) { const h = (this.planStats.rerolls ||= {}); h[used] = (h[used] || 0) + 1; } // preps by refreshes used
+    if (st.by) { const h = (this.planStats.by ||= {}); for (const [k, v] of Object.entries(st.by)) h[k] = (h[k] || 0) + v; } // stops by cause
     let any = false;
     for (const k of Object.keys(this.planStats.stops)) {
       this.planStats.stops[k] += st[k] || 0;
@@ -2304,12 +2368,16 @@ export class SPEnv {
     try {
       if (this.full) { // legacy's whole prep, its rehearsal (as the env sets it) run inline before prepEnd
         if (this.bossRehearsal !== null) m.botRehearsal = m.round === m.gd.bossRound || m.round === m.gd.hiddenRound ? this.bossRehearsal : this.rehearsal;
-        if (this.econ) this._econPrep(m, ps, ctx, startUids, d);
+        if (this.econ) { botPrepPreForTraining(m, ps, this.legacyPre); this._econPrep(m, ps, ctx, startUids, d); } // (LEGACY_BOT runs its own)
         const job = runSteps((this.econ ? LAYOUT_ONLY : LEGACY_BOT).prepBegin(m, ps, {}));
         // an inline rehearsal job (virtual time: no worker) runs to its end now, so prepEnd applies the rehearsed plan
         if (job && !job.done && !job.remote && typeof job.run === 'function') for (let k = 0; k < 1e5 && !job.run(Infinity); k++); // loop-cap: job slices
         runSteps(LEGACY_BOT.prepEnd(m, ps, job && job.done ? job : null));
-      } else runSteps((this.natTeach && ps._nat ? (this.natPlan.econ ? (this._natEconSteps ||= natEconProcureOnly(this.natPlan.econ)) : NAT_PROCURE_ONLY) : PROCURE_ONLY).prepBegin(m, ps, {}));
+      } else {
+        // 0.4.0 legacy's pre-prep steps first (PRE_LEGACY: production legacy's own prefix; the nat route bot: PRE_NAT)
+        botPrepPreForTraining(m, ps, this.natTeach && ps._nat ? PRE_NAT : PRE_LEGACY);
+        runSteps((this.natTeach && ps._nat ? (this.natPlan.econ ? (this._natEconSteps ||= natEconProcureOnly(this.natPlan.econ)) : NAT_PROCURE_ONLY) : PROCURE_ONLY).prepBegin(m, ps, {}));
+      }
     }
     catch (e) { this.stats.errors++; if (this.errorSamples.length < 20) this.errorSamples.push(`teacher: ${e.stack?.slice(0, 300)}`); }
     finally {
@@ -2329,7 +2397,7 @@ export class SPEnv {
   /** v4c: the econ policy's action for seat ps (version 2 observation, sampled at temp; -1 = nothing legal). */
   _econPick(m, ps, ctx2) {
     const E = this.econ;
-    if (!E.enc) { E.enc = new Encoder(m.gd, { version: 2 }); E.o = new Float32Array(E.enc.dim); E.mk = new Uint8Array(E.enc.A); }
+    if (!E.enc) { E.enc = new Encoder(m.gd, { vocabGd: this.vocabGd, version: 2 }); E.o = new Float32Array(E.enc.dim); E.mk = new Uint8Array(E.enc.A); }
     const r = E.enc.encode(m, ps, { ...ctx2, pubSnap: undefined, sel: undefined }, E.o, E.mk);
     const { logits } = E.pol.forward(E.o, E.mk, { value: false });
     let mx = -Infinity; for (let a = 0; a < E.enc.A; a++) if (E.mk[a] && logits[a] > mx) mx = logits[a];
@@ -2427,8 +2495,10 @@ export class SPEnv {
   _hookSteps(slot) {
     const env = this;
     const ready = (ps) => { try { env.readyHook(slot.m, ps, slot); } catch (e) { env.stats.errors++; if (env.errorSamples.length < 20) env.errorSamples.push(`readyHook: ${e.stack?.slice(0, 200)}`); } try { ps.setReady(true); } catch { /* refused */ } };
-    return slot.hookSteps ||= { legacy: createBotPrepSteps({ ready }), layout: createBotPrepSteps({ takeOffers: noop, sellJunk: noop, buyLoopSteps: none, levelUp: noop,
-      advisorSpendSteps: none, spendDown: noop, maybeFreeze: noop, ready, ...(env.equipHook ? { equipItems: env.equipHook } : {}) }) };
+    // legacy seats: 0.4.0's botPrepBeginSteps runs its pre-prep steps before LEGACY_PREP (PRE_LEGACY)
+    const withPre = (steps) => ({ *prepBegin(m, ps, o) { botPrepPreForTraining(m, ps, PRE_LEGACY); return yield* steps.prepBegin(m, ps, o); }, prepEnd: steps.prepEnd });
+    return slot.hookSteps ||= { legacy: withPre(createBotPrepSteps({ ready })), layout: createBotPrepSteps({ takeOffers: noop, sellJunk: noop, buyLoopSteps: none, levelUp: noop,
+      planSpendSteps: none, spendDown: noop, maybeFreeze: noop, ready, ...(env.equipHook ? { equipItems: env.equipHook } : {}) }) };
   }
 
   close() { for (const slot of this.slots) if (slot) try { slot.m.dispose(); } catch { /* */ } }

@@ -54,7 +54,7 @@ function handle(type, payload) {
   }
   if (type === 8) {
     out(9, Buffer.from(JSON.stringify({ stats: env.stats, summary: env.summary(), yield: env.yieldSummary(), results: env.results, errors: env.errorSamples,
-      snap: env.snapStats, snapPool: Object.fromEntries([...env.snaps].map(([k, v]) => [k, v.length])) })));
+      ...(env.seatPlan ? { plan: env.planStats } : {}), snap: env.snapStats, snapPool: Object.fromEntries([...env.snaps].map(([k, v]) => [k, v.length])) })));
     return;
   }
   if (type === 12) { out(13, Buffer.from(JSON.stringify(env.describe()))); return; }
