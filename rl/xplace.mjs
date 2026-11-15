@@ -201,7 +201,7 @@ export class XPlacer {
     // board refitted, one-step edits of Q's pick; lineup variants are not featurizable and stay off); no sims. Replaces K / pert / gen / ens.
     // P2 (11-15) pool.ext 1: the lineup variants (pool.lineup / lineupT) stay in and are scored on the lineup-aware features (xpool
     // extOf: the problem with their bench pieces appended); a lineup pick swaps bench <-> board, then places (needs a scorer trained on ext labels)
-    p.ext = !!(o.pool && Number(o.pool.ext || 0));
+    p.ext = !!(o.pool && Number(o.pool.ext || 0)); p.lineupMargin = Number((o.pool && o.pool.lineupMargin) || 0);
     p.pool = o.pool && p.q ? createPool({ ...o.pool, lineup: p.ext ? Number(o.pool.lineup || 0) : 0, qnet: p.net }) : null;
     return p;
   }
@@ -237,7 +237,9 @@ export class XPlacer {
         const chosenOf = (c) => (c.li != null ? R.lineups[c.li] : P.chosen), plans = idx.map((j) => R.cands[j].plan);
         const cfs = idx.map((j) => (this.net.cfg.cf ? h16(xCandFeatures(m, ps, chosenOf(R.cands[j]), R.cands[j].plan, plans[0])) : null));
         const Q = this.net.score(XE.X, this.net.encode(XE.X), plans.map((pl) => xAssignOf(XE.X, pl)), cfs);
-        let best = 0; for (let j = 1; j < Q.length; j++) if (Q[j] > Q[best]) best = j;
+        // pool.lineupMargin m (P2, default 0): a lineup candidate is picked only if its Q beats the best board-only candidate's by m
+        const LM = Number(this.lineupMargin || 0), isL = (j) => R.cands[idx[j]].li != null;
+        let best = 0; for (let j = 1; j < Q.length; j++) if (Q[j] - (isL(j) ? LM : 0) > Q[best] - (isL(best) ? LM : 0)) best = j;
         const c = R.cands[idx[best]];
         S.cands = (S.cands || 0) + plans.length; S.poolSrc = S.poolSrc || {}; S.poolSrc[c.src] = (S.poolSrc[c.src] || 0) + 1; S.ext = (S.ext || 0) + 1;
         if (best === 0 || Q[best] - Q[0] <= this.margin) return null;
