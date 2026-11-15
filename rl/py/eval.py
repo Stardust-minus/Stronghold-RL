@@ -26,6 +26,7 @@ def run(a, policy=None):
                     'metrics': True, 'check': True, 'tripLog': a.trips, **({'lpObs': a.lp_obs if a.lp_obs == 'raw' else float(a.lp_obs)} if getattr(a, 'lp_obs', None) else {}), 'obsVersion': a.obs_version, **({'obsExt': a.obs_ext} if getattr(a, 'obs_ext', None) else {}), **({'bondLog': True} if getattr(a, 'bond_log', False) else {}),
                     **({'forceBand': a.force_band} if a.force_band else {}),
                     **({'actLog': True} if getattr(a, 'act_log', False) else {}),
+                    **({'diagLog': True} if getattr(a, 'diag_log', False) else {}), **({'diagForce': json.loads(a.diag_force)} if getattr(a, 'diag_force', None) else {}),
                     **({'pickerHead': {'head': a.picker_head, 'trunk': a.picker_trunk, 'K': a.picker_k}} if getattr(a, 'picker_head', None) else {}),
                     **({'normalPicker': {'head': a.npicker_head, 'K': a.npicker_k, 'from': a.npicker_from, 'to': a.npicker_to, **({'mode': a.npicker_mode} if a.npicker_mode else {}), **({'margin': a.npicker_margin} if a.npicker_margin is not None else {}), **({'w': [float(x) for x in a.npicker_w.split(',')]} if getattr(a, 'npicker_w', None) else {}), **({'pool': True, 'edits': a.npicker_edits, 'max': a.npicker_max} if getattr(a, 'npicker_pool', False) else {})}} if getattr(a, 'npicker_head', None) else {}),
                     **({'pLabel': json.loads(a.plabel)} if getattr(a, 'plabel', None) else {}),
@@ -247,6 +248,8 @@ if __name__ == '__main__':
     ap.add_argument('--xplace', default=None, help='xplace: env xPlace JSON {"model": <xplace model JSON>, "rounds": "all|normal|boss"} (learned layout policy, no sims)')
     ap.add_argument('--nat-plan', default=None, help='NAT arm: env natPlan JSON (plan obs block + terms); a NAT checkpoint needs it (its obs has the plan block)')
     ap.add_argument('--act-log', action='store_true', help='per RL seat: applied actions, buys by kind, 机变 picks, bounty outcomes, items equipped (perMatch act)')
+    ap.add_argument('--diag-log', action='store_true', help='(P2 diag) with --bond-log: bond strip, board / hand tiers, funds and layers by source, policy prep shop stats (env diagLog)')
+    ap.add_argument('--diag-force', default=None, help='(P2 diag) env diagForce JSON: econ {bonds,n,until} | t2 {round,arm,bonds}; interventions, diagnostics only')
     ap.add_argument('--bounty-field', action='store_true', help="experiment: an RL seat's legacy layout models its own bounty spawns at normal rounds (env bountyField)")
     a = ap.parse_args()
     a.obs_version = int(os.environ.get('EVAL_OBS', '3'))  # teacher / legacy baselines: the env layout (4 = full control, one-round-trip plans)
@@ -257,6 +260,7 @@ if __name__ == '__main__':
         torch.set_num_threads(4)  # small batches: a wide intra-op pool only starves the environment processes
         from model import load
         dev = torch.device(a.device)
+        if dev.type == 'cuda' and os.environ.get('SPRL_CUDA_MEM_FRAC'): torch.cuda.set_per_process_memory_fraction(float(os.environ['SPRL_CUDA_MEM_FRAC']))  # (P2) shared GPUs
         net, _ = load(a.ckpt, dev); net.eval()
         if hasattr(net, 'with_value'): net.with_value = False  # (A1) SPNet5: acting never needs the critic
         a.obs_version = 4 if 'tiles' in net.spec['blocks'] else 3 if 'bands' in net.spec['blocks'] else 2

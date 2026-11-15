@@ -162,3 +162,28 @@ const noopT = () => {};
 // eslint-disable-next-line require-yield -- an empty step generator
 const noneT = function* () { return null; };
 export const NAT_PROCURE_ONLY = bot.createBotPrepSteps({ arrangeSteps: noneT, equipItems: noopT }, NAT_POLICY);
+
+/** (P2 diag, 11-15) The nat bot with an economy opening: while round <= until it buys members of one economy bond (the
+ *  first of `bonds` it can start; countsHand bonds activate from the bench) until n distinct are held, and keeps them
+ *  (core) for the rest of the match. E = { bonds: ['visiShip', 'miraShip'], n: 2, until: 6, bonus: 60 }. Teacher-only. */
+export function natEconPolicy(E = {}) {
+  const list = E.bonds || ['visiShip', 'miraShip'], n = E.n || 2, until = E.until ?? 8, bonus = E.bonus ?? 80;
+  const heldOf = (gd, ps, b) => { const s = new Set(); for (const p of ps.allChess()) if (bonds(gd, p.id).includes(b)) s.add(gd.baseIdOf(p.id)); return s; };
+  const mine = (gd, ps) => { let best = null, k = 0; for (const b of list) { const h = heldOf(gd, ps, b).size; if (h > k) { k = h; best = b; } } return best; };
+  return Object.freeze({
+    ...NAT_POLICY,
+    core(m, ps, id) {
+      if (NAT_POLICY.core(m, ps, id)) return true;
+      const gd = ps.gd || m.gd, b = mine(gd, ps);
+      return !!b && bonds(gd, id).includes(b) && heldOf(gd, ps, b).has(gd.baseIdOf(id));
+    },
+    buyBonus(m, ps, id) {
+      const v = NAT_POLICY.buyBonus(m, ps, id);
+      if (m.round > until) return v;
+      const gd = ps.gd || m.gd, base = gd.baseIdOf(id), b = mine(gd, ps);
+      for (const c of b ? [b] : list) { const h = heldOf(gd, ps, c); if (h.size < n && !h.has(base) && bonds(gd, id).includes(c)) return v + bonus; }
+      return v;
+    },
+  });
+}
+export function natEconProcureOnly(E) { return bot.createBotPrepSteps({ arrangeSteps: noneT, equipItems: noopT }, natEconPolicy(E)); }

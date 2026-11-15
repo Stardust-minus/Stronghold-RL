@@ -29,7 +29,7 @@ import { xFeaturize as xFeaturizeP, xAssignOf as xAssignOfP, xCandFeatures as xC
 import { createLabelHook } from './xsearch.mjs';
 import { HumanProxies } from './proxies.mjs'; // (N8) co-op proxies teammate proxy pool (trackE-v2 cfabf0d3)
 // (N5) the route bots' national-route bot (legacy buy loop + NAT_POLICY), the plan-known teacher of natPlan.teacher 'nat'
-import { natSetup, NAT_PROCURE_ONLY, NATIONS as M_NATIONS, PAIRS as M_PAIRS } from './trackm/routebots.mjs';
+import { natSetup, NAT_PROCURE_ONLY, NATIONS as M_NATIONS, PAIRS as M_PAIRS, natEconProcureOnly } from './trackm/routebots.mjs';
 
 // Legacy prep with its procurement switched off — rewards too (the policy picks them, under the 让盟约 mask): a personal
 // choice left over, arrange, equip, final arrange (+ rehearsal); prepEnd (legacy) applies the rehearsed plan, resolves
@@ -223,6 +223,15 @@ export class SPEnv {
     // action histogram (11-13, diagnostics, off): per RL seat the policy's applied actions, buys / rewards by kind, 机变 picks
     // by family, its bounty units spawned / leaked at normal-round battles, the items legacy equips; res.act per match
     this.actLog = !!o.actLog;
+    // (P2 diag, 11-15, eval only, off) diagLog: per logged seat (with bondLog) the whole bond strip, board / hand tiers at
+    // every battle start, funds by source (addFunds reasons, pending funds by effect), layer gains by source (garrison of an
+    // elite / a normal piece, battle, bond effects, items, choices), free / paid refreshes, price discounts (远见), and per
+    // policy prep the shop offers seen / bought by tier and what was left affordable at END. diagForce (interventions):
+    // econ { bonds, n, until }: policy seats buy members of one economy bond until n distinct are held (rounds <= until) and
+    // never sell them; lineupW [w0..w6]: legacy's lineup adds w[tier] (x1.9 elite) per unit of a policy seat (patches/0005); t2 { round, arm 'none'|'S'|'ctrl', bonds }: at that round's prep start each policy seat with an
+    // active tier-1 two-tier class bond is granted a missing member ('S') or a same-tier unit outside its bonds ('ctrl').
+    this.diagLog = !!o.diagLog;
+    this.diagForce = o.diagForce || null;
     // bounty-aware legacy layout (11-13 experiment, off): an RL seat's legacy layout at a normal round models its own bounty
     // spawns too (bot.js fieldModel reads m.wave.spawns only; rehearsal adds the bounties) — env-side, bot.js unchanged
     this.bountyField = !!o.bountyField;
@@ -763,6 +772,7 @@ export class SPEnv {
       };
     }
     if (this.actLog) this._actInstrument(slot);
+    if (this.diagLog || this.diagForce) this._diagInstrument(slot);
     if (this.timing) { // battle stepping time, rehearsal fields ('r:…') apart from real battles (as tools/botbench.mjs)
       const timing = this.timing, nb = slot.m.newBattle.bind(slot.m);
       slot.m.newBattle = (opts) => {
@@ -1381,6 +1391,148 @@ export class SPEnv {
     }
   }
 
+  // ---- (P2 diag) diagLog / diagForce: see the constructor ----
+  _diagRec(slot, pid) {
+    const all = (slot.dg ||= new Map());
+    let x = all.get(pid);
+    if (!x) { x = { funds: {}, layers: {}, freeRef: 0, freeRefMira: 0, paidRef: 0, disc: 0, discVisi: 0, buys: [], preps: [], cur: null, seen: null, grant: null, econ: null }; all.set(pid, x); }
+    return x;
+  }
+
+  _diagInstrument(slot) {
+    const m = slot.m, gd = m.gd, env = this, stack = [];
+    for (const ps of m.players.values()) {
+      const pid = ps.playerId, af = ps.addFunds, rf = ps.refresh;
+      ps.addFunds = function (n, o = {}) {
+        const r = af.call(this, n, o);
+        if (r > 0) { const x = env._diagRec(slot, pid); let k = (o && o.reason) || ''; if (!k) { const t = stack[stack.length - 1]; k = t ? 'src:' + (t.source?.key || '?') : 'other'; } x.funds[k] = (x.funds[k] || 0) + r; }
+        return r;
+      };
+      ps.refresh = function (...a) {
+        const free = this.shop.freeRefreshes > 0, mira = !!this.bonds?.miraShip?.active, r = rf.apply(this, a);
+        if (!(r && r.error)) { const x = env._diagRec(slot, pid); if (free) { x.freeRef++; if (mira) x.freeRefMira++; } else x.paidRef++; }
+        return r;
+      };
+    }
+    const D = m.dispatcher, call = D._call;
+    D._call = function (ps, key, handler, hook, source, ev, repeat) {
+      const fr = { source, pf0: ps?.pendingFunds || 0, nested: 0 }; stack.push(fr);
+      try { return call.apply(this, arguments); } finally {
+        stack.pop();
+        const d = (ps?.pendingFunds || 0) - fr.pf0;
+        if (d !== 0) {
+          const own = d - fr.nested;
+          if (own > 0 && ps) { const x = env._diagRec(slot, ps.playerId), k = 'pending:' + (source?.key || key); x.funds[k] = (x.funds[k] || 0) + own; }
+          if (stack.length) stack[stack.length - 1].nested += d;
+        }
+      }
+    };
+    const disp = m.dispatch;
+    m.dispatch = function (ps, hook, ev, ...rest) {
+      if (ps && ev) {
+        if (hook === 'onLayers' && ev.bondId && ev.to > ev.from) {
+          const src = stack[stack.length - 1]?.source;
+          const cat = ev.reason === 'battle' ? 'battle' : src ? (src.kind === 'garrison' ? (src.piece && gd.isGolden(src.piece.id) ? 'gE' : 'gN') : src.kind === 'bond' ? 'b:' + (src.bondId || src.key) : String(src.kind)) : String(ev.reason || 'other').split(':')[0];
+          const x = env._diagRec(slot, ps.playerId), L = (x.layers[ev.bondId] ||= {}); L[cat] = (L[cat] || 0) + (ev.to - ev.from);
+        } else if (hook === 'onBuy' && ev.slot && ev.kind === 'chess') {
+          const x = env._diagRec(slot, ps.playerId), dd = (ev.slot.basePrice || 0) - (ev.price || 0);
+          if (dd > 0) { x.disc += dd; if ((ps.counters?.['bondaddon:visi:disc'] || 0) > 0) x.discVisi += dd; }
+          x.buys.push([m.round, gd.tierOf(ev.slot.id), ev.price ?? null, ev.piece?.id && gd.isGolden(ev.piece.id) ? 1 : 0]);
+        }
+      }
+      return disp.call(this, ps, hook, ev, ...rest);
+    };
+    if (this.diagForce?.lineupW) for (const pid of slot.rl) { const q = m.players.get(pid); if (q) q._lineupTierW = this.diagForce.lineupW; } // patches/0005: legacy lineup values tiers more for this seat
+    if (this.diagForce?.t2) { const ep = m.enterPrep; m.enterPrep = function (...a) { const r = ep.apply(this, a); try { env._diagT2(slot); } catch (e) { env.stats.errors++; if (env.errorSamples.length < 20) env.errorSamples.push(`diagT2: ${String(e && e.stack).slice(0, 300)}`); } return r; }; }
+  }
+
+  static _chessBonds(gd, id) { return gd.chess(id)?.bonds || []; }
+
+  /** Battle start: the seat's whole bond strip, board / hand (tier, elite) and its prep summary of this round. */
+  _diagBattle(slot, ps, rec) {
+    const m = slot.m, gd = m.gd, x = this._diagRec(slot, ps.playerId), s = slot.seat.get(ps.playerId);
+    const pl = s?.plan || ps._nat || null, EC = ['visiShip', 'miraShip', 'investShip'];
+    const pc = (p) => { const bs = SPEnv._chessBonds(gd, p.id); return [gd.tierOf(p.id), gd.isGolden(p.id) ? 1 : 0, (pl && bs.includes(pl.P) ? 1 : 0) + (pl && pl.S && bs.includes(pl.S) ? 2 : 0) + (bs.some((b) => EC.includes(b)) ? 4 : 0)]; };
+    const board = [], hand = [];
+    for (const [, p] of ps.board || []) if (p && p.kind === 'chess') board.push(pc(p));
+    for (const p of [...(ps.hand || []), ...(ps.temp || [])]) if (p && p.kind === 'chess') hand.push(pc(p));
+    const bonds = (ps.privateView().bonds || []).filter((b) => (b.count || 0) > 0 || (b.layers || 0) > 0).map((b) => [b.bondId, b.active && !b.off ? (b.tier || 0) : 0, b.layers || 0, b.count || 0]);
+    (rec.dg ||= []).push({ r: m.round, ph: m.phase, b: bonds, board, hand, lv: ps.shop?.level ?? null, funds: ps.funds, prep: x.cur && x.cur.r === m.round ? x.cur : null });
+    rec.plan = s?.plan ? { P: s.plan.P, S: s.plan.S } : ps._nat ? { P: ps._nat.P, S: ps._nat.S } : null;
+    rec.diag = { funds: x.funds, layers: x.layers, freeRef: x.freeRef, freeRefMira: x.freeRefMira, paidRef: x.paidRef, disc: x.disc, discVisi: x.discVisi, buys: x.buys, grant: x.grant, econ: x.econ, visiDisc: ps.counters?.['bondaddon:visi:disc'] || 0 };
+  }
+
+  /** A policy prep action: shop offers seen this prep (by tier), buys by tier, level-ups, refreshes; at END the affordable
+   *  chess left in the shop (tier, price, P / S member) and the funds left. */
+  _diagAct(slot, ps, a, dec) {
+    const m = slot.m, gd = m.gd, x = this._diagRec(slot, ps.playerId);
+    if (!x.cur || x.cur.r !== m.round) { x.cur = { r: m.round, offer: [0, 0, 0, 0, 0, 0, 0], buy: [0, 0, 0, 0, 0, 0, 0], lv: 0, ref: 0, acts: 0, end: null, lv0: ps.shop?.level ?? null, f0: ps.funds }; x.preps.push(x.cur); x.seen = new WeakSet(); }
+    const P = x.cur, slots = ps.shop?.slots || [];
+    for (const sl of slots) if (sl && sl.kind === 'chess' && !sl.sold && !x.seen.has(sl)) { x.seen.add(sl); P.offer[gd.tierOf(sl.id)]++; }
+    P.acts++;
+    if (a >= ACT.BUY && a < ACT.SELL) { const sl = slots[a - ACT.BUY]; if (sl && sl.kind === 'chess') P.buy[gd.tierOf(sl.id)]++; }
+    else if (a === ACT.LEVEL) P.lv++;
+    else if (a === ACT.REFRESH) P.ref++;
+    else if (a === ACT.END) {
+      const plan = slot.seat.get(ps.playerId)?.plan, held = new Set(ps.allChess().map((p) => gd.baseIdOf(p.id)));
+      const left = [];
+      for (const sl of slots) if (sl && sl.kind === 'chess' && !sl.sold) { const pr = ps.priceOf(sl), bs = SPEnv._chessBonds(gd, sl.id);
+        if (pr <= ps.funds) left.push([gd.tierOf(sl.id), pr, plan && bs.includes(plan.P) ? 1 : 0, plan && plan.S && bs.includes(plan.S) ? 1 : 0, held.has(gd.baseIdOf(sl.id)) ? 1 : 0]); }
+      const boardT = []; for (const [, p] of ps.board || []) if (p && p.kind === 'chess') boardT.push(gd.tierOf(p.id));
+      P.end = { funds: ps.funds, lv: ps.shop?.level ?? null, upg: ps.shop?.upgradePrice ?? null, left, boardMin: boardT.length ? Math.min(...boardT) : null, hand: (ps.hand || []).filter(Boolean).length };
+    }
+  }
+
+  /** diagForce.econ: buy a missing member of the seat's economy bond while fewer than n are held (rounds <= until); refuse its sale. */
+  _diagEcon(slot, ps, a, mask, dec) {
+    const E = this.diagForce.econ, m = slot.m, gd = m.gd, x = this._diagRec(slot, ps.playerId), n = E.n || 2;
+    const st = (x.econ ||= { bond: null, buys: 0, blockedSells: 0, firstRound: null });
+    const heldB = (b) => new Set(ps.allChess().filter((p) => SPEnv._chessBonds(gd, p.id).includes(b)).map((p) => gd.baseIdOf(p.id)));
+    if (st.bond && a >= ACT.SELL && a < ACT.REWARD) { const p = dec.owned?.[a - ACT.SELL]; if (p && SPEnv._chessBonds(gd, p.id).includes(st.bond) && heldB(st.bond).size <= n) { st.blockedSells++; return ACT.END; } }
+    if (m.round > (E.until ?? 6)) return a;
+    const slots = ps.shop?.slots || [];
+    for (const b of (st.bond ? [st.bond] : (E.bonds || ['visiShip', 'miraShip']))) {
+      const h = heldB(b); if (h.size >= n) continue;
+      for (let j = 0; j < slots.length; j++) {
+        const sl = slots[j]; if (!sl || sl.kind !== 'chess' || sl.sold || !mask[ACT.BUY + j]) continue;
+        if (!SPEnv._chessBonds(gd, sl.id).includes(b) || h.has(gd.baseIdOf(sl.id))) continue;
+        if (a === ACT.BUY + j) return a;
+        st.bond = b; st.buys++; st.firstRound ??= m.round; return ACT.BUY + j;
+      }
+    }
+    return a;
+  }
+
+  /** diagForce.t2 at the prep start of round t2.round: the grant (see the constructor). The bond is drawn the same way in every arm. */
+  _diagT2(slot) {
+    const T = this.diagForce.t2, m = slot.m, gd = m.gd;
+    if (m.round !== (T.round ?? 14)) return;
+    const TWO = T.bonds || ['preciShip', 'arcaneShip', 'deputShip', 'indomShip', 'steadShip'];
+    for (const pid of slot.rl) {
+      const ps = m.players.get(pid); if (!ps || !ps.alive) continue;
+      const x = this._diagRec(slot, pid); if (x.grant) continue;
+      const pv = ps.privateView().bonds || [];
+      const cand = pv.filter((b) => b.active && !b.off && (b.tier || 0) === 1 && TWO.includes(b.bondId) && (gd.bond(b.bondId)?.thresholds || []).length >= 2);
+      if (!cand.length) { x.grant = { arm: T.arm, none: 'nobond' }; continue; }
+      const rng = mulberry32((slot.seed ^ 0x7E57 ^ Math.imul((Number(String(pid).split('_')[1]) || 0) + 1, 0x9E3779B1)) >>> 0);
+      const B = cand[Math.floor(rng() * cand.length)].bondId;
+      const held = new Set(ps.allChess().map((p) => gd.baseIdOf(p.id)));
+      const mem = (gd.bond(B).visibleMembers || []).filter((id) => !held.has(id));
+      if (!mem.length) { x.grant = { arm: T.arm, bond: B, none: 'nomember' }; continue; }
+      const pick = mem[Math.floor(rng() * mem.length)], tier = gd.tierOf(pick);
+      let id = pick;
+      if (T.arm === 'ctrl') {
+        const mine = new Set(pv.filter((b) => (b.count || 0) > 0).map((b) => b.bondId)), all = new Set();
+        for (const bid of Object.keys(gd._bonds || {})) for (const c of gd.bond(bid)?.visibleMembers || []) all.add(c);
+        const pool = [...all].filter((c) => gd.tierOf(c) === tier && !held.has(c) && !SPEnv._chessBonds(gd, c).some((b) => mine.has(b))).sort();
+        id = pool.length ? pool[Math.floor(rng() * pool.length)] : null;
+      }
+      if (T.arm === 'none' || !id) { x.grant = { arm: T.arm, bond: B, id: pick, tier, ok: false }; continue; }
+      const p = ps.acquireChess(id, { source: 'diag', fromPool: false });
+      x.grant = { arm: T.arm, bond: B, id, tier, ok: !!p };
+    }
+  }
+
   _actSummary(slot) {
     const m = slot.m, out = [];
     for (const pid of slot.rl) {
@@ -1420,6 +1572,7 @@ export class SPEnv {
       (rec.trace ||= []).push({ r: m.round, ph, lp: ps.lp, teamLp: team.lp, funds: ps.funds, level: ps.shop?.level ?? null, buys: st.buys, sells: st.sells,
         refreshes: st.refreshes, merges: st.merges, leaks: st.leaks, fundsGained: st.fundsGained, bossDamage: st.bossDamage, layers: Math.round(bondTerms(m.gd, ps.privateView().bonds, true).S * 100) });
       if ([6, 9, 12].includes(m.round) && !rec['r' + m.round]) rec['r' + m.round] = row;
+      if (this.diagLog) this._diagBattle(slot, ps, rec);
       slot.bl.set(pid, rec);
     }
   }
@@ -1668,6 +1821,11 @@ export class SPEnv {
           planned: dec.planned, rerolls: seatPlanRerolls(ps) } : {}) },
         this.obs.subarray(k * D, (k + 1) * D), this.mask.subarray(k * A, (k + 1) * A));
       dec.own = r.own; dec.owned = r.owned;
+      if (this.diagForce?.econ && dec.kind === 'prep') { // (P2 diag) the held economy pair cannot be sold: its SELL rows are masked
+        const st = this._diagRec(slot, ps.playerId).econ, n = this.diagForce.econ.n || 2;
+        if (st?.bond) { const gd = m.gd, held = new Set(ps.allChess().filter((p) => SPEnv._chessBonds(gd, p.id).includes(st.bond)).map((p) => gd.baseIdOf(p.id)));
+          if (held.size <= n) { const mk = this.mask.subarray(k * A, (k + 1) * A); (r.owned || []).forEach((p, j) => { if (p && SPEnv._chessBonds(gd, p.id).includes(st.bond) && mk[ACT.SELL + j]) { mk[ACT.SELL + j] = 0; st.maskedSells = (st.maskedSells || 0) + 1; } }); } }
+      }
       const pv = this.natPlan && (this.natPlan.slots || this.natPlan.head) ? this._planView(r.own, r.owned) : null;
       const blind = pd && (this.natPlan.blind || hum); // (N1) natPlan.blind: a plan decision does not see the current plan (N8: a co-op replan neither)
       if (this.natPlan && s.plan && !blind) this._planObs(r.own?.bonds, s.plan, this.obs, k * D + this.encoder.dim, this.natPlan.slots ? pv : null);
@@ -1882,6 +2040,8 @@ export class SPEnv {
       return;
     }
     if (this.full && this._applyFull(dec, a)) return;
+    if (this.diagForce?.econ && dec.kind === 'prep' && d.valid()) a = this._diagEcon(slot, ps, a, mask, dec);
+    if (this.diagLog && dec.kind === 'prep' && d.valid()) this._diagAct(slot, ps, a, dec);
     if (!d.valid()) { this._drop(dec); return; }
     if (a === ACT.END) { this._drop(dec); if (!d.complete()) d.fallback(); return; }
     let intent = null;
@@ -2083,7 +2243,7 @@ export class SPEnv {
         // an inline rehearsal job (virtual time: no worker) runs to its end now, so prepEnd applies the rehearsed plan
         if (job && !job.done && !job.remote && typeof job.run === 'function') for (let k = 0; k < 1e5 && !job.run(Infinity); k++); // loop-cap: job slices
         runSteps(LEGACY_BOT.prepEnd(m, ps, job && job.done ? job : null));
-      } else runSteps((this.natTeach && ps._nat ? NAT_PROCURE_ONLY : PROCURE_ONLY).prepBegin(m, ps, {}));
+      } else runSteps((this.natTeach && ps._nat ? (this.natPlan.econ ? (this._natEconSteps ||= natEconProcureOnly(this.natPlan.econ)) : NAT_PROCURE_ONLY) : PROCURE_ONLY).prepBegin(m, ps, {}));
     }
     catch (e) { this.stats.errors++; if (this.errorSamples.length < 20) this.errorSamples.push(`teacher: ${e.stack?.slice(0, 300)}`); }
     finally {
