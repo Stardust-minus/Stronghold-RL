@@ -59,6 +59,9 @@ FIXED_MP1W = [{'name': 'mixmp1w', 'key': 'ABYSS', 'configs': W(solo_ABYSS=0.2108
 FIXED_AUTO1 = [{'name': 'mixauto1', 'key': 'ABYSS', 'configs': W(solo_NORMAL=0.15, solo_HARD=0.85, solo_ABYSS=0.0)}]  # (scr0) weights set per update by auto_mix()
 FIXED_HARD1 = [{'name': 'mixhard1', 'key': 'HARD', 'configs': W(solo_HARD=1.0)}]  # (scr0) proxy task: solo HARD only
 FIXED_MP2 = [{'name': 'mixmp2', 'key': 'ABYSS', 'configs': W(solo_ABYSS=0.4444, coop4_ABYSS=0.157, coop2_ABYSS=0.0832, coop3_ABYSS=0.0281, coop4l_ABYSS=0.0384, coop2l_ABYSS=0.026, solo_HARD=0.0966, coop4_HARD=0.0385, coop2_HARD=0.0204, coop3_HARD=0.0069, solo_NORMAL=0.0386, coop4_NORMAL=0.0128, coop2_NORMAL=0.0068, coop3_NORMAL=0.0023)}]  # (11-13) final phase: solo ~45% of samples, humans + model ~50%, coop*l ~5% (mp1's per-game sample factors)
+# P2 (11-15) mp2h: mp2 for a version whose top difficulty is HARD (二期上 act2autochess@V2_1 has no ABYSS): every ABYSS weight moved to HARD
+FIXED_MP2H = [{'name': 'mixmp2h', 'key': 'HARD', 'configs': [{'name': n, 'w': round(sum(c['w'] for c in FIXED_MP2[0]['configs'] if c['name'].replace('ABYSS', 'HARD') == n), 6)}
+    for n in dict.fromkeys(c['name'].replace('ABYSS', 'HARD') for c in FIXED_MP2[0]['configs'])]}]
 
 def cpu_list(s):
     out = set()
@@ -115,7 +118,7 @@ ap.add_argument('--npicker-head', default=None, help='normal-round layout picker
 ap.add_argument('--npicker-k', type=int, default=8); ap.add_argument('--npicker-from', type=int, default=1); ap.add_argument('--npicker-to', type=int, default=13)
 ap.add_argument('--npicker-mode', default=None); ap.add_argument('--npicker-margin', type=float, default=None)
 ap.add_argument('--human-proxy', default=None, help="co-op proxies: env humanProxy JSON for the human-proxy seats (tools/rl/proxies.mjs), e.g. a teammate population '{\"kinds\":[\"mix:legacy=0.4|nat:rand=0.4|class=0.1|noisy:50=0.1\"],\"log\":false}'; off = legacy proxies")
-ap.add_argument('--mix', default='v1', choices=['v1', 'v2', 'v3', 'v3s', 'v3sc', 'solo1', 'solo1w', 'mp1', 'mp1w', 'mp2', 'hard1', 'auto1'], help='v2 (11-12): fixed mix with coop4ai (4 RL seats) ABYSS .20 / HARD .06')
+ap.add_argument('--mix', default='v1', choices=['v1', 'v2', 'v3', 'v3s', 'v3sc', 'solo1', 'solo1w', 'mp1', 'mp1w', 'mp2', 'mp2h', 'hard1', 'auto1'], help='v2 (11-12): fixed mix with coop4ai (4 RL seats) ABYSS .20 / HARD .06')
 ap.add_argument('--reward-by', default='{}', help='per-difficulty reward overrides, e.g. {"ABYSS": {"round": 0, "win": 1.0}} (env rewardBy)')
 ap.add_argument('--freeze-band', action='store_true', help='band choice fixed: no gradient on enc.bands / ptr.bands (no optimizer entries), band-decision rows out of the policy-gradient and entropy terms (their KL anchor stays)')
 ap.add_argument('--lr-warmup', type=int, default=0, help='resume: ramp lr linearly over this many updates after the value warm-up (fresh Adam moments)')
@@ -163,7 +166,7 @@ a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 AMP = (lambda: torch.autocast('cuda', dtype=torch.bfloat16)) if a.amp else contextlib.nullcontext  # (A1) --amp
 if a.curriculum == 'fixed':
-    STAGES = FIXED_AUTO1 if a.mix == 'auto1' else FIXED_HARD1 if a.mix == 'hard1' else FIXED if a.mix == 'v1' else FIXED2 if a.mix == 'v2' else FIXED3S if a.mix == 'v3s' else FIXED3SC if a.mix == 'v3sc' else FIXED_SOLO1 if a.mix == 'solo1' else FIXED_SOLO1W if a.mix == 'solo1w' else FIXED_MP1 if a.mix == 'mp1' else FIXED_MP1W if a.mix == 'mp1w' else FIXED_MP2 if a.mix == 'mp2' else FIXED3
+    STAGES = FIXED_AUTO1 if a.mix == 'auto1' else FIXED_HARD1 if a.mix == 'hard1' else FIXED if a.mix == 'v1' else FIXED2 if a.mix == 'v2' else FIXED3S if a.mix == 'v3s' else FIXED3SC if a.mix == 'v3sc' else FIXED_SOLO1 if a.mix == 'solo1' else FIXED_SOLO1W if a.mix == 'solo1w' else FIXED_MP1 if a.mix == 'mp1' else FIXED_MP1W if a.mix == 'mp1w' else FIXED_MP2 if a.mix == 'mp2' else FIXED_MP2H if a.mix == 'mp2h' else FIXED3
 reward_over = json.loads(a.reward)
 reward_by = json.loads(a.reward_by)
 dev = torch.device(a.device)
