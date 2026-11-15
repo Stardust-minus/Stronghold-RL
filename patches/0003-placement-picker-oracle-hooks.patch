@@ -1,13 +1,13 @@
 diff --git a/server/match/bot.js b/server/match/bot.js
-index 0e161670..6603d22d 100644
+index 83f8d39a..2130fb4f 100644
 --- a/server/match/bot.js
 +++ b/server/match/bot.js
-@@ -818,15 +818,22 @@ function bossWaveOf(m, ps) {
+@@ -1382,9 +1382,13 @@ function bossWaveOf(m, ps) {
   * a dwell on its first tiles so damage dealers reach it; missing data falls back to every ground path from the own
   * gates.
   */
--export function fieldModel(m, ps = null) {
-+export function fieldModel(m, ps = null, { bounty = null } = {}) {
+-export function fieldModel(m, ps = null, body = false) {
++export function fieldModel(m, ps = null, body = false, { bounty = null } = {}) {
    const boss = m.wave ? null : bossWaveOf(m, ps);
    const wave = m.wave || (boss && boss.wave);
 +  // bounty-aware (tools/rl opt-in: `bounty`, or m._bountyAware = the RL seats; absent in production): the seat's active
@@ -17,17 +17,21 @@ index 0e161670..6603d22d 100644
    // visible-only (RL env opt-in, m._visibleOnly = the RL seats; absent in production): the model of a player who sees only
    // the wave preview — routes by preview gate / flight, no per-spawn route index, no spawn mods, no round HP multiplier
    const vis = !!(ps && m._visibleOnly && typeof m._visibleOnly.has === 'function' && m._visibleOnly.has(ps.playerId));
-   const slotKey = vis ? '_botPathVis' : '_botPath';
-   const cacheKey = `${m.round}|${m.stageId}|${wave ? wave.templateId : 'boss'}|${boss ? boss.side : ''}`;
--  if (m[slotKey] && m[slotKey].key === cacheKey) return m[slotKey];
-+  if (withB) { // its own cache per seat (the bounties are the seat's)
-+    const bc = (m._botPathB ||= new Map()), bk = `${cacheKey}|${vis ? 'v' : ''}|${ps.bounties.map((b) => b.id).join(',')}`, hit = bc.get(ps.playerId);
+@@ -1392,7 +1396,12 @@ export function fieldModel(m, ps = null, body = false) {
+   // §37.61 the body model (a boss round only) has its own cache slot: the default model stays cached beside it
+   body = !!(body && boss);
+   const slot = (body ? '_botPathBody' : '_botPath') + (vis ? 'Vis' : '');
+-  if (m[slot] && m[slot].key === cacheKey) return m[slot];
++  // a bounty-aware model has its own cache per seat (the bounties are the seat's)
++  const bk = withB ? `${cacheKey}|${body ? 'b' : ''}|${vis ? 'v' : ''}|${ps.bounties.map((b) => b.id).join(',')}` : null;
++  if (withB) {
++    const hit = (m._botPathB ||= new Map()).get(ps.playerId);
 +    if (hit && hit.key === bk) return hit;
-+  } else if (m[slotKey] && m[slotKey].key === cacheKey) return m[slotKey];
++  } else if (m[slot] && m[slot].key === cacheKey) return m[slot];
    const gd = ps?.gd || m.gd;
    const st = m.stage;
    const gpaths = (st && (st.groundPathsWithDevices || st.groundPaths)) || {};
-@@ -842,7 +849,8 @@ export function fieldModel(m, ps = null) {
+@@ -1408,7 +1417,8 @@ export function fieldModel(m, ps = null, body = false) {
      routesOut.push({ n, fly, tiles: own, tileTime, hp: Math.max(100, hp), dwell });
    };
    const routes = wave && Array.isArray(wave.routes) ? wave.routes : [];
@@ -37,29 +41,30 @@ index 0e161670..6603d22d 100644
    // boss pair templates route to both goals: keep the routes ending on this player's half (mirrored for 'R')
    const ownRoute = (rt) => {
      if (!boss || !Array.isArray(rt.end)) return true;
-@@ -931,7 +939,9 @@ export function fieldModel(m, ps = null) {
+@@ -1526,8 +1536,10 @@ export function fieldModel(m, ps = null, body = false) {
    let wsum = 0;
    for (const w of foes.values()) wsum += w;
    const armor = [...foes.entries()].map(([k, w]) => { const [def, res] = k.split('|').map(Number); return { def, res, w: w / wsum }; });
--  m[slotKey] = { key: cacheKey, routes: routesOut, index, ground, flyTotal, airflow: airflowOf(st, toBoard, boss && boss.side === 'R'), armor, dps: new Map() };
-+  const built = { key: cacheKey, routes: routesOut, index, ground, flyTotal, airflow: airflowOf(st, toBoard, boss && boss.side === 'R'), armor, dps: new Map() };
-+  if (withB) { built.key = `${cacheKey}|${vis ? 'v' : ''}|${ps.bounties.map((b) => b.id).join(',')}`; m._botPathB.set(ps.playerId, built); return built; }
-+  m[slotKey] = built;
-   return m[slotKey];
+-  m[slot] = { key: cacheKey, routes: routesOut, index, ground, flyTotal, airflow: airflowOf(st, toBoard, boss && boss.side === 'R'), armor, dps: new Map(),
++  const built = { key: cacheKey, routes: routesOut, index, ground, flyTotal, airflow: airflowOf(st, toBoard, boss && boss.side === 'R'), armor, dps: new Map(),
+     lead: leadTiles.size ? { tiles: leadTiles, strike: strikeTiles.size ? strikeTiles : null } : null };
++  if (withB) { built.key = bk; m._botPathB.set(ps.playerId, built); return built; }
++  m[slot] = built;
+   return m[slot];
  }
  
-@@ -1180,8 +1190,8 @@ export function planLayout(m, ps, pieces, params = LAYOUT_PARAMS, opts = {}) {
+@@ -1804,8 +1816,8 @@ export function planLayout(m, ps, pieces, params = LAYOUT_PARAMS, opts = {}) {
  }
  
  /** planLayout as a step generator: yields after each placed piece (Match slices a bot's prep, see botPrepBeginSteps). */
 -export function* planLayoutSteps(m, ps, pieces, params = LAYOUT_PARAMS, { occupied = new Set(), recOf = null, cacheScoring = true } = {}) {
--  const model = fieldModel(m, ps);
+-  const model = fieldModel(m, ps, params.body > 0);
 +export function* planLayoutSteps(m, ps, pieces, params = LAYOUT_PARAMS, { occupied = new Set(), recOf = null, cacheScoring = true, bounty = null } = {}) {
-+  const model = fieldModel(m, ps, { bounty });
++  const model = fieldModel(m, ps, params.body > 0, { bounty });
    const map = ps.deployMap();
    const pgd = ps.gd || m.gd;
    const rec = recOf || ((p) => (p.kind === 'token' ? pgd.token(p.id) : rangeRec(ps, pgd.chess(p.id))));
-@@ -1381,7 +1391,7 @@ function bossCandidateOpts(m, ps, byUid, plan) {
+@@ -2005,7 +2017,7 @@ function bossCandidateOpts(m, ps, byUid, plan) {
    }
    const hp = bossPoolHp(m.gd, bossId, alive.length, { hpMul: roundHpMul(m) });
    return {
@@ -68,19 +73,19 @@ index 0e161670..6603d22d 100644
      kind,
      modeId: m.modeId,
      round: m.round,
-@@ -1532,7 +1542,7 @@ export function* createRehearsalSteps(m, ps, chosen, plans, { delegate = false,
+@@ -2168,7 +2180,7 @@ export function* createRehearsalSteps(m, ps, chosen, plans, { delegate = false,
    if ((!m.wave && !boss) || distinct.length < 2 || !(m.botRehearsal > 0)) return null;
    // [ASSUMED] #315: a boss field has no time limit. Cap the rehearsal; do not use the live fight's seed.
    const cap = boss ? faRehearsalTicks(m) : null;
--  const cands = distinct.slice(0, Math.min(8, candidateLimit));
-+  const cands = distinct.slice(0, Math.min(m._oracle ? 256 : 8, candidateLimit));
+-  const cands = distinct.slice(0, Math.min(maxCandidates, candidateLimit));
++  const cands = distinct.slice(0, Math.min(m._oracle ? 256 : maxCandidates, candidateLimit));
    const byUid = new Map(chosen.map((p) => [p.uid, p]));
    const inputs = [];
    const battles = [];
-@@ -2700,3 +2710,669 @@ export function createBotPrepSteps(actions = {}, policy = null) {
+@@ -4887,3 +4899,666 @@ export function botUseCommand(m, ps, battleMarks = false) {
+   }
+   return !!ps.useCommand(view.effectId, target).ok;
  }
- 
- const LEGACY_PREP = createBotPrepSteps();
 +
 +/**
 + * Model-AI layout pick (tools/rl observation version 5; training and the model-AI seat only, never called by legacy or
@@ -94,18 +99,15 @@ index 0e161670..6603d22d 100644
 +  let chosenSet = new Set(chosen.map((p) => p.uid));
 +  for (const [, p] of [...ps.board]) { // as arrangeSteps: board chess that are not chosen leave (hand, or sold)
 +    if (p.kind !== 'chess' || chosenSet.has(p.uid)) continue;
-+    if (economyPlan(m, ps)) {
-+      if (!ps.find(p.uid)) continue;
-+      for (let guard = 0; guard < 32 && freeSlot(ps.hand) < 0; guard++) {
-+        const extra = [...ps.board.values()].filter(q => q.kind === 'chess' && !chosenSet.has(q.uid));
-+        if (!advisorRoomStep(m, ps, { handOnly: true, extra })) break;
-+        chosen = chooseLineup(m, ps, context(m, ps)).set;
-+        chosenSet = new Set(chosen.map(q => q.uid));
-+        if (!ps.find(p.uid) || chosenSet.has(p.uid)) break;
-+      }
-+      if (!ps.find(p.uid) || chosenSet.has(p.uid)) continue;
++    let idx = freeSlot(ps.hand);
++    if (idx < 0 && (pagerKeeps(m, ps, p) || planProtected(m, ps, p))) { // arrangeSteps §37.69 / §37.71
++      const gd = ps.gd || m.gd;
++      const cand = ps.hand.filter((q) => q && q.kind === 'chess' && !chosenSet.has(q.uid) && !pagerKeeps(m, ps, q)
++        && !planProtected(m, ps, q) && !gd.isGolden(q.id) && (ctx.copies.get(gd.baseIdOf(q.id)) || 0) < 2)
++        .sort((a, b) => pieceValue(m, ps, a, ctx) - pieceValue(m, ps, b, ctx) || a.uid - b.uid)[0];
++      if (cand && tryDo(() => ps.sell(cand.uid))) idx = freeSlot(ps.hand);
++      else if (planProtected(m, ps, p) && planItemRoomFor(m, ps)) idx = freeSlot(ps.hand);
 +    }
-+    const idx = freeSlot(ps.hand);
 +    if (idx >= 0) tryDo(() => ps.move(p.uid, { area: 'hand', idx }));
 +    else tryDo(() => ps.sell(p.uid));
 +  }

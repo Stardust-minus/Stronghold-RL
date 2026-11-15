@@ -98,6 +98,9 @@ ap.add_argument('--strict-preview', action='store_true', help='strict preview fo
 ap.add_argument('--xplace', default=None, help='xplace: env xPlace JSON (learned layout scorer, no sims), training envs and in-run evals')
 ap.add_argument('--picker-head', default=None, help='boss-round layout picker in the training envs and in-run evals (env pickerHead; with --picker-trunk, a frozen JS trunk export; boss rehearsal 0)')
 ap.add_argument('--picker-trunk', default=None); ap.add_argument('--picker-k', type=int, default=8)
+ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: legacy\'s pre-prep steps a policy seat keeps (default: commands, useCommand, self on; pager off)')
+ap.add_argument('--seat-plan', action='store_true', help='(0.4.0) train under the one-round-trip prep plan (env seatPlanEcon); in-run evals too')
+ap.add_argument('--version', default=None, help='(0.4.0) game version (shared/versions.js id; default act2autochess = 二期下): every env process and the in-run evals')
 ap.add_argument('--nat-plan', default=None, help='(11-13) NAT arm: env natPlan JSON (plan pair obs block, national / secondary terms, potential); in-run evals too')
 ap.add_argument('--visible-only', action='store_true', help='deploy information set for the RL seats (env visibleOnly), in training and in-run evals')
 ap.add_argument('--lp-obs', default=None, help="own-LP obs field for every seat: 'raw' (raw LP) or a scale k on lp / lp0 (env lpObs)")
@@ -202,7 +205,10 @@ full_cpus = os.sched_getaffinity(0)  # the unit's whole CPU set: in-run evaluati
 if a.env_cpus:
     os.sched_setaffinity(0, cpu_list(a.env_cpus) & full_cpus)  # the environment processes inherit this at spawn
 # P10: training seeds from 1e9, far from every evaluation range (7e6 + config index x 1e6)
-envs = [NodeEnv({'envs': a.envs, 'configs': STAGES[0]['configs'], 'seed': 1_000_000_000 + 10_000_000 * (i + 1) + a.seed_offset, 'envSeed': 1000 + i + a.seed_offset // 1000,
+if a.version:
+    os.environ['SPRL_VERSION'] = a.version  # (0.4.0) inherited by every env process and the in-run eval.py
+envs = [NodeEnv({**({'version': a.version} if a.version else {}), **({'legacyPre': json.loads(a.legacy_pre)} if a.legacy_pre else {}),
+                 **({'seatPlanEcon': True} if a.seat_plan else {}), 'envs': a.envs, 'configs': STAGES[0]['configs'], 'seed': 1_000_000_000 + 10_000_000 * (i + 1) + a.seed_offset, 'envSeed': 1000 + i + a.seed_offset // 1000,
                  'humans': 'random', 'legacyMates': a.legacy_mates, 'rehearsal': a.rehearsal, 'reward': reward_over, **({'rewardBy': reward_by} if reward_by else {}),
                  'obsVersion': 4 if 'tiles' in spec['blocks'] else 3 if 'bands' in spec['blocks'] else 2,
                  **({'obsExt': spec['ext']} if spec.get('ext') else {}),  # (A1) the checkpoint's version 3 extension blocks
@@ -331,7 +337,7 @@ def launch_eval(path, block=False, second=False):
     out = os.path.join(a.out, f'eval-{steps}-b{a.eval2_boss_rehearsal}.json' if second else f'eval-{steps}.json')
     cmd = [sys.executable, os.path.join(os.path.dirname(__file__), 'eval.py'), '--ckpt', path, '--out', out, '--greedy',
            '--matches', str(a.eval_matches), '--chunks', str(a.eval_chunks), '--envs', '6', '--node', a.node,
-           '--bond-log', *(['--lp-obs', str(a.lp_obs)] if a.lp_obs else []), *(['--visible-only'] if a.visible_only else []), *(['--strict-preview'] if a.strict_preview else []), *(['--picker-head', a.picker_head, '--picker-trunk', a.picker_trunk, '--picker-k', str(a.picker_k)] if a.picker_head else []), *(['--npicker-head', a.npicker_head, '--npicker-k', str(a.npicker_k), '--npicker-from', str(a.npicker_from), '--npicker-to', str(a.npicker_to), *(['--npicker-mode', a.npicker_mode] if a.npicker_mode else []), *(['--npicker-margin', str(a.npicker_margin)] if a.npicker_margin is not None else [])] if a.npicker_head else []), *(['--xplace', a.xplace] if a.xplace else []), *(['--nat-plan', a.nat_plan] if a.nat_plan else []), '--configs', a.eval2_configs if second else a.eval_configs, '--rehearsal', str(a.rehearsal), '--device', a.device] + (['--boss-rehearsal', str(a.eval2_boss_rehearsal if second else a.boss_rehearsal)] if second or a.boss_rehearsal is not None else []) \
+           '--bond-log', *(['--version', a.version] if a.version else []), *(['--legacy-pre', a.legacy_pre] if a.legacy_pre else []), *(['--seat-plan'] if a.seat_plan else []), *(['--lp-obs', str(a.lp_obs)] if a.lp_obs else []), *(['--visible-only'] if a.visible_only else []), *(['--strict-preview'] if a.strict_preview else []), *(['--picker-head', a.picker_head, '--picker-trunk', a.picker_trunk, '--picker-k', str(a.picker_k)] if a.picker_head else []), *(['--npicker-head', a.npicker_head, '--npicker-k', str(a.npicker_k), '--npicker-from', str(a.npicker_from), '--npicker-to', str(a.npicker_to), *(['--npicker-mode', a.npicker_mode] if a.npicker_mode else []), *(['--npicker-margin', str(a.npicker_margin)] if a.npicker_margin is not None else [])] if a.npicker_head else []), *(['--xplace', a.xplace] if a.xplace else []), *(['--nat-plan', a.nat_plan] if a.nat_plan else []), '--configs', a.eval2_configs if second else a.eval_configs, '--rehearsal', str(a.rehearsal), '--device', a.device] + (['--boss-rehearsal', str(a.eval2_boss_rehearsal if second else a.boss_rehearsal)] if second or a.boss_rehearsal is not None else []) \
           + (['--band-policy', '1'] if a.band_policy > 0 else [])  # the policy's own band picks are evaluated too
     p = subprocess.Popen(cmd, stdout=open(out + '.log', 'w'), stderr=subprocess.STDOUT,
                          env={**os.environ, 'OMP_NUM_THREADS': '4'}, preexec_fn=lambda: os.sched_setaffinity(0, full_cpus))

@@ -4,7 +4,9 @@
 // (sims), which must stay 0. Prints team win per config and the per-decision cost; writes an eval.py-style JSON (stackrep.py
 // reads it) and, with --dump, every policy decision (obs, mask, JS logits) for the torch parity check.
 //   node tools/rl/release/play.mjs <release dir> [--configs solo:ABYSS,coop4h1:ABYSS] [--matches 8] [--seed 300000000]
-//        [--envs 4] [--no-pickers] [--out <eval json>] [--dump <base>]
+//        [--envs 4] [--no-pickers] [--out <eval json>] [--dump <base>] [--version <id>]
+//   --version (0.4.0): the game version this process plays (tools/rl/version.mjs; default act2autochess = 二期下); the
+//   release's dataId must be that version's (a model reads only its own vocabulary; --allow-data-id to play anyway)
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
@@ -53,6 +55,8 @@ for (const cfg of configs) {
     ...(coop ? { mateRehearsal: E.mateRehearsal, humanProxy: { kinds: ['legacy'], log: true } } : {}),
     ...(pickers ? { normalPicker: npick, xPlace: xp } : {}), mode: 'policy',
   });
+  const did = env.spec().dataId;
+  if (man.dataId && did !== man.dataId && !argv.includes('--allow-data-id')) throw new Error(`release dataId ${man.dataId} != this env's ${did} (game version / data; --allow-data-id to play anyway)`);
   let b = env.reset(), dec = 0, ms = 0, msMax = 0;
   if (b.n && b.D !== net.D) throw new Error(`observation size ${b.D} != policy D ${net.D} (env settings or dataId differ)`);
   const t0 = performance.now();

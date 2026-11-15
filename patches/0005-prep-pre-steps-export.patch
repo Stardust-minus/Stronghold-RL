@@ -1,0 +1,24 @@
+diff --git a/server/match/bot.js b/server/match/bot.js
+index 51794b18..06155380 100644
+--- a/server/match/bot.js
++++ b/server/match/bot.js
+@@ -2530,6 +2530,19 @@ export function* botPrepBeginSteps(m, ps, options = {}) {
+   return yield* LEGACY_PREP.prepBegin(m, ps, options);
+ }
+ 
++/**
++ * Training only (tools/rl of github.com/Stardust-minus/Stronghold-RL; never called by the server or legacy): the steps
++ * botPrepBeginSteps runs before legacy's prep — 规程 指令 drafts (autoPickCommands) and economy commands (botUseCommand),
++ * §37.75 the seat's own plan (selfPlan), §37.69 the 杰西卡 寻呼模块 (pagerUse) — each switchable, so a model-AI seat keeps
++ * the ones its policy does not decide. All on: botPrepBeginSteps' own prefix (the same calls in the same order).
++ */
++export function botPrepPreForTraining(m, ps, { commands = true, useCommand = true, self = true, pager = true } = {}) {
++  if (commands) ps.autoPickCommands();
++  if (useCommand) botUseCommand(m, ps, false);
++  if (self) selfPlan(m, ps);
++  if (pager) pagerUse(m, ps);
++}
++
+ /** Prep routine, end: the rehearsed layout (when it beat the default plan), temp, a free hand slot, Ready. */
+ export function botPrepEnd(m, ps, job = null) {
+   runSteps(botPrepEndSteps(m, ps, job));

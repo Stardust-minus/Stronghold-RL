@@ -4,7 +4,7 @@
 // 机变 bounty card — the estimate the external-AI digest also hands out (server/match/aiDigest.js).
 import { createHash } from 'node:crypto';
 import { LEGACY_BOT } from '../../server/match/botStrategyContract.js';
-import { DEFAULT_VERSION } from '../../shared/versions.js';
+import { versionOfData, versionById, versionSlug } from '../../shared/versions.js';
 import { pieceDir, parseKey, freeSlot, boardTileOf } from '../../server/match/board.js';
 import { rotateOffset } from '../../server/sim/dir.js';
 import { gateOf } from '../../server/match/waves.js';
@@ -171,13 +171,16 @@ export function buildVocab(gd, version = 3) {
   const bond = new Map(bondIds.map((id, i) => [id, i]));
   // the observation's meaning depends on these id lists: a model trained on one hash reads another's codes wrongly
   // version 2 = the ppo1/ppo2 layout (its hash input unchanged, so the same dataId); 3 = S5 blocks + band choice (ppo3)
+  // (0.4.0) the game version of the data (shared/versions.js): its id joins the hash and its slug prefixes the dataId, so
+  // every version has its own dataIds; the default (act2autochess = 二期下) keeps the hash input and so the dataIds of before
+  const vid = versionOfData(raw), slug = versionById(vid) ? versionSlug(versionById(vid)) : vid;
   const hash = createHash('sha256').update(JSON.stringify(version >= 4
-    ? [DEFAULT_VERSION, [...piece.keys()], [...enemy.keys()], [...band.keys()], bondIds, [...boss.keys()], 'obs4', TILES, OWNED]
+    ? [vid, [...piece.keys()], [...enemy.keys()], [...band.keys()], bondIds, [...boss.keys()], 'obs4', TILES, OWNED]
     : version >= 3
-    ? [DEFAULT_VERSION, [...piece.keys()], [...enemy.keys()], [...band.keys()], bondIds, [...boss.keys()], 'obs3']
-    : [DEFAULT_VERSION, [...piece.keys()], [...enemy.keys()], [...band.keys()], bondIds]))
+    ? [vid, [...piece.keys()], [...enemy.keys()], [...band.keys()], bondIds, [...boss.keys()], 'obs3']
+    : [vid, [...piece.keys()], [...enemy.keys()], [...band.keys()], bondIds]))
     .digest('hex').slice(0, 12);
-  return { piece, enemy, band, bandList, bond, boss, bondIds, hash, dataId: `${DEFAULT_VERSION}-${hash}`, sizes: { piece: piece.size + 1, enemy: enemy.size + 1, band: band.size + 1,
+  return { piece, enemy, band, bandList, bond, boss, bondIds, hash, dataId: `${slug}-${hash}`, sizes: { piece: piece.size + 1, enemy: enemy.size + 1, band: band.size + 1,
     boss: boss.size + 1,
     card: CARD_BUCKETS, stage: STAGE_BUCKETS, kind: KIND_BUCKETS, bonds: bondIds.length, bond: bondIds.length + 1 } };
 }
@@ -216,10 +219,12 @@ export function layout(vocab, version = 3, ext = null) {
 
 /** Per-decision context the encoder needs beyond the views (env bookkeeping, never hidden game state). */
 export class Encoder {
-  constructor(gd, { version = 3, ext = null } = {}) {
+  constructor(gd, { version = 3, ext = null, vocabGd = null } = {}) {
     // ext (A1): { board, hist } version 3 extension blocks; null / all off = the plain layout (and spec) of version 3
     this.ext = version === 3 && ext && (ext.board || ext.hist) ? { board: !!ext.board, hist: !!ext.hist } : null;
-    this.gd = gd; this.version = version; this.vocab = buildVocab(gd, version); this.lay = layout(this.vocab, version, this.ext); this.dim = this.lay.dim;
+    // vocabGd (0.4.0, transfer tests; env vocabFrom): the codes and the dataId come from another version's data (an id it
+    // lacks codes 0); the observation's values from the match's own data. Absent: this data's vocabulary (the default)
+    this.gd = gd; this.version = version; this.vocab = buildVocab(vocabGd || gd, version); this.vocabFrom = vocabGd ? versionOfData(vocabGd.raw) : null; this.lay = layout(this.vocab, version, this.ext); this.dim = this.lay.dim;
     this.A = version >= 4 ? NUM_ACTIONS_V4 : version >= 3 ? ACT.BAND + BANDS : ACT.BAND; // version 2: the 60 actions of ppo1/ppo2
     this.maxActions = version >= 4 ? MAX_PREP_ACTIONS_V4 : MAX_PREP_ACTIONS;
   }
@@ -228,7 +233,8 @@ export class Encoder {
     return { dataId: this.vocab.dataId, version: this.version, dim: this.dim, actions: this.A, act: ACT, kinds: KIND, blocks: this.lay.blocks, ids: this.lay.ids,
       vocab: this.vocab.sizes, bonds: this.vocab.bondIds, limits: { SHOP, HAND, TEMP, BOARD, OWNED, REWARDS, PERSONAL, CARDS, ENEMIES, MATES,
       MAX_PREP_ACTIONS: this.maxActions, ...(this.version >= 4 ? { TILES, TILE_R0, TILE_C0, TILE_COLS, DIRS } : {}) },
-      ...(this.ext ? { ext: this.ext, extLimits: { TILES, TILE_R0, TILE_C0, TILE_COLS, HIST_N } } : {}) };
+      ...(this.ext ? { ext: this.ext, extLimits: { TILES, TILE_R0, TILE_C0, TILE_COLS, HIST_N } } : {}),
+      ...(this.vocabFrom ? { vocabFrom: this.vocabFrom } : {}) };
   }
 
   pieceCode(id) { if (!id) return 0; return this.vocab.piece.get(this.gd.baseIdOf?.(id) ?? id) ?? this.vocab.piece.get(id) ?? 0; }

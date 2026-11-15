@@ -1,11 +1,11 @@
 diff --git a/server/match/bot.js b/server/match/bot.js
-index 6603d22..3a19cd5 100644
+index 2130fb4f..51794b18 100644
 --- a/server/match/bot.js
 +++ b/server/match/bot.js
-@@ -770,7 +770,9 @@ function buyScore(m, ps, id, ctx) {
-   // Humans and bots count equally; a single soft penalty still allows valuable own merges.
-   if (c.tier >= 5 && !c.isGolden && !c.diyFor && m.pool.has(base) && m.alivePlayers().some((mate) =>
-     mate !== ps && gd.bandBondIds(mate.bandId).some((b) => !gd.modeInactiveBonds.has(b) && c.bonds.includes(b)))) s -= 18;
+@@ -1282,7 +1282,9 @@ function buyScore(m, ps, id, ctx) {
+   // needs that bond too. Humans and bots count equally; one penalty however many teammates; an own merge (MERGE_HIT)
+   // or a missing blocker / healer still outweighs it.
+   if (!c.isGolden && !c.diyFor && m.pool.has(base) && c.bonds.some((b) => ctx.mateBonds?.has(b))) s -= c.tier >= 5 ? 18 : 12;
 -  return s + (ctx.policy?.buyBonus(m, ps, id, ctx) || 0);
 +  // co-op proxies (tools/rl/proxies.mjs, eval-only teammate proxy): seeded buy-score noise; never set by the server
 +  const total = s + (ctx.policy?.buyBonus(m, ps, id, ctx) || 0);
@@ -13,16 +13,16 @@ index 6603d22..3a19cd5 100644
  }
  
  // ---------------------------------------------------------------------------------------------------
-@@ -2019,7 +2021,7 @@ export function* buyLoopSteps(m, ps, { fillOnly = false, maxRefreshes = 0, polic
-   let memo = null;
-   for (let guard = 0; guard < 40; guard++) {
+@@ -2825,7 +2827,7 @@ export function* buyLoopSteps(m, ps, { fillOnly = false, maxRefreshes = 0, polic
      if (guard > 0) yield;
+     // §37.69: the 杰西卡 seat's missing 谢拉格 members come first
+     if (!policy && pagerBuy(m, ps)) { memo = null; continue; }
 -    if (!policy && !fillOnly && tradeOnce(m, ps, () => context(m, ps))) continue;
 +    if ((!policy || policy.trade === true) && !fillOnly && tradeOnce(m, ps, () => context(m, ps))) continue; // route bots: policy.trade (local copy only)
+     if (!policy && !fillOnly && layerRefresh(m, ps)) { refreshes++; continue; }
      if (policy) takeOffers(m, ps, policy); // a merge reward can enable another merge before upgrading
      if (customPolicy && !fillOnly && policy.canLevel(m, ps)) {
-       const oldLevel = ps.shop.level;
-@@ -2698,7 +2700,7 @@ const LEGACY_PREP_ACTIONS = Object.freeze({
+@@ -4851,7 +4853,7 @@ const LEGACY_PREP_ACTIONS = Object.freeze({
  export function createBotPrepSteps(actions = {}, policy = null) {
    const economic = policy ? {
      // [ASSUMED] Ioleta owns its refresh budget; legacy/adaptive retain the expiring-fund sweep.
@@ -31,7 +31,7 @@ index 6603d22..3a19cd5 100644
      takeOffers: (m, ps) => takeOffers(m, ps, policy),
      sellJunk: (m, ps) => sellJunk(m, ps, policy),
      buyLoopSteps: (m, ps, opts) => buyLoopSteps(m, ps, { ...opts, policy }),
-@@ -3241,13 +3243,20 @@ export function rehearseCandidatesForTraining(m, ps, chosen, cands, { seed = 'fi
+@@ -5427,13 +5429,20 @@ export function rehearseCandidatesForTraining(m, ps, chosen, cands, { seed = 'fi
        let opts = boss ? bossCandidateOpts(m, ps, byUid, plan) : candidateOpts(m, ps, byUid, plan);
        if (!opts) return null;
        if (!boss && seed === 'fixed') opts = { ...opts, seed: deriveSeed(0xA11CE, `n:${m.round}:${ps.seat}`) };
@@ -53,7 +53,7 @@ index 6603d22..3a19cd5 100644
        } catch { return null; }
      });
    } finally { m._oracle = hadOracle; }
-@@ -3376,3 +3385,411 @@ export function stackOracleForTraining(m, ps, { K = 16, perturb = true, seed = '
+@@ -5562,3 +5571,411 @@ export function stackOracleForTraining(m, ps, { K = 16, perturb = true, seed = '
    if (best > 0) runSteps(applyPlanSteps(m, ps, chosen, cands[best]));
    return { n: cands.length, idx: best, layers0: sc[0].layers, layers: sc[best].layers, boss: !!boss };
  }
@@ -466,7 +466,7 @@ index 6603d22..3a19cd5 100644
 +  return now.size === keep.size && [...keep].every((u) => now.has(u));
 +}
 diff --git a/server/match/botIoletaPolicy.js b/server/match/botIoletaPolicy.js
-index 796a297..a456fc6 100644
+index 796a297a..a456fc60 100644
 --- a/server/match/botIoletaPolicy.js
 +++ b/server/match/botIoletaPolicy.js
 @@ -40,7 +40,7 @@ const inactive = (m, gd, id) => gd.modeInactiveBonds.has(id)

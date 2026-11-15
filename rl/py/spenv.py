@@ -32,7 +32,10 @@ class NodeEnv:
     """One Node process with `envs` matches. step_async/wait let a caller overlap several processes."""
 
     def __init__(self, opts, node='node', server=SERVER):
-        self.p = subprocess.Popen([node, server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        # (0.4.0) the game version is per process (tools/rl/version.mjs): opts['version'] starts the server with SPRL_VERSION;
+        # absent, the process inherits SPRL_VERSION (unset: act2autochess, the default)
+        env = dict(os.environ, SPRL_VERSION=opts['version']) if opts.get('version') else None
+        self.p = subprocess.Popen([node, server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env)
         self._send(1, json.dumps(opts).encode())
         t, payload = self._recv()
         assert t == 1, t
