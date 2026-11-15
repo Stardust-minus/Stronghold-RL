@@ -245,6 +245,7 @@ export class SPEnv {
     // pickers place, as before). planStats.rerolls = preps by refreshes used (over the table: a stop).
     this.seatPlanEcon = !!o.seatPlanEcon && !this.full;
     this.seatPlan = (this.full && o.seatPlan !== false) || this.seatPlanEcon;
+    this.refreshCap = Number(o.refreshCap || 0); // P2 (off): refresh action masked after N refreshes in a prep (see the encoder wrap)
     this.seatPlanParts = o.seatPlanParts || {}; // { refreshes, offers } table sizes per level / tier (seatPlan.js defaults 12 / 6)
     // placement labels (version 4 teacher): a prep's samples are held until its end, then each MOVE sample gets the set of
     // owned rows legacy still moves in this prep (u32 `aux`, for a set-valued loss) and each tile sample the selected
@@ -846,6 +847,21 @@ export class SPEnv {
       onEnd: (s) => { slot.summary = s; slot.ended = true; } });
     if (this.humanProxy) this.humanProxy.setup(slot);
     if (!this.encoder) this.encoder = new Encoder(slot.m.gd, { vocabGd: this.vocabGd, version: this.obsVersion, ...(this.obsExt ? { ext: this.obsExt } : {}) });
+    // P2 (11-15, off by default) refreshCap N: the deploy protocol's pre-drawn refreshes — a policy seat's refresh action is masked
+    // for the rest of a prep once it refreshed N times in that prep (counted per round; this.rcap = { preps, hit, capped })
+    if (this.refreshCap > 0 && !this.encoder._rcap) {
+      const enc = this.encoder, f = enc.encode.bind(enc), cap = this.refreshCap, st = (this.rcap = { masked: 0, hitPreps: 0 });
+      enc._rcap = true;
+      enc.encode = (m, ps, ctx, obs, mask) => {
+        const r = f(m, ps, ctx, obs, mask);
+        if (mask && ps && ctx && ctx.kind !== 'card') {
+          const c = (ps._rcap ||= { r: -1, r0: 0, hit: false }), now = ps.stats?.refreshes ?? 0;
+          if (c.r !== m.round) { c.r = m.round; c.r0 = now; c.hit = false; }
+          if (mask[ACT.REFRESH] && now - c.r0 >= cap) { mask[ACT.REFRESH] = 0; st.masked++; if (!c.hit) { c.hit = true; st.hitPreps++; } }
+        }
+        return r;
+      };
+    }
     if (this.bountyAware) slot.m._bountyAware = new Set(slot.rl);
     if (slot.recipeSeat.size) { const rs = this.recipeSeats.recipes, mm = slot.m;
       mm.externalAI = { config: { mode: 'recipe' }, observe() {}, close() {}, planFor: (q) => { const k = slot.recipeSeat.get(q.playerId); return k ? recipePlan(mm, q, rs[k - 1]) : null; } }; }

@@ -46,6 +46,8 @@ def run(a, policy=None):
                 opts['vocabFrom'] = a.vocab_from  # (0.4.0) encode with another version's vocabulary (transfer tests)
             if getattr(a, 'legacy_pre', None):
                 opts['legacyPre'] = json.loads(a.legacy_pre)  # (0.4.0) legacy's pre-prep steps a policy seat keeps (env PRE_MODEL)
+            if getattr(a, 'refresh_cap', None):
+                opts['refreshCap'] = a.refresh_cap  # P2: mask a policy seat's refresh after N refreshes in a prep (deploy pre-draw budget)
             if getattr(a, 'seat_plan', False):  # (0.4.0) the one-round-trip prep plan for the economy policy (env seatPlanEcon)
                 opts['seatPlanEcon'] = True
                 if getattr(a, 'seat_plan_refreshes', None) is not None:
@@ -72,6 +74,9 @@ def run(a, policy=None):
     for e in envs:
         e.close()
     out = aggregate(configs, owner, stats, decisions, 'legacy' if a.legacy else 'rl')
+    if any(s and 'rcap' in s for s in stats):  # P2 refresh cap: masked refresh decisions and preps that hit the cap, per config
+        for cfg in configs:
+            out['configs'][cfg]['rcap'] = {k: sum((s.get('rcap') or {}).get(k, 0) for s, o in zip(stats, owner) if o == cfg and s) for k in ('masked', 'hitPreps')}
     if any(s and 'plan' in s for s in stats):  # (0.4.0) seat plan: stop points and refreshes used per prep, per config
         for cfg in configs:
             agg = {'plans': 0, 'stops': defaultdict(int), 'stopPreps': defaultdict(int), 'rerolls': defaultdict(int), 'by': defaultdict(int)}
@@ -287,6 +292,7 @@ if __name__ == '__main__':
     ap.add_argument('--version', default=None, help="game version (shared/versions.js id): act2autochess (default, 二期下), act2autochess@V2_1 (二期上), act3autochess@V3_1 (规程·序列Ⅰ)")
     ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: which of legacy\'s 0.4.0 steps a policy seat keeps, e.g. {"self":false} or {"faHunt":true} (default commands, useCommand on; self, pager, faHunt off)')
     ap.add_argument('--seat-plan', action='store_true', help='(0.4.0) one round trip per prep for the policy seats (env seatPlanEcon: prep-start view of the others, own refresh table and streams, stop points counted)')
+    ap.add_argument('--refresh-cap', type=int, default=None, help='P2: mask the policy seats\' refresh action after N refreshes in a prep (deploy pre-draw budget study)')
     ap.add_argument('--seat-plan-refreshes', type=int, default=None, help='with --seat-plan: refresh-table rows per shop level (seatPlan.js default 12)')
     ap.add_argument('--vocab-from', default=None, help="(0.4.0, transfer tests) encode with this version's vocabulary and dataId (env vocabFrom), e.g. a 二期下 model on --version act2autochess@V2_1")
     ap.add_argument('--allow-data-id', action='store_true', help="run a checkpoint whose dataId differs from the env's (a transfer test; the codes mean other things)")
