@@ -235,7 +235,7 @@ export class SPEnv {
     // every battle start, funds by source (addFunds reasons, pending funds by effect), layer gains by source (garrison of an
     // elite / a normal piece, battle, bond effects, items, choices), free / paid refreshes, price discounts (远见), and per
     // policy prep the shop offers seen / bought by tier and what was left affordable at END. diagForce (interventions):
-    // econ { bonds, n, until }: policy seats buy members of one economy bond until n distinct are held (rounds <= until) and
+    // econ { bonds, n, until, engine }: policy seats buy members of one economy bond until n distinct are held (rounds <= until) and
     // never sell them; lineupW [w0..w6]: legacy's lineup adds w[tier] (x1.9 elite) per unit of a policy seat (patches/0005); t2 { round, arm 'none'|'S'|'ctrl', bonds }: at that round's prep start each policy seat with an
     // active tier-1 two-tier class bond is granted a missing member ('S') or a same-tier unit outside its bonds ('ctrl').
     this.diagLog = !!o.diagLog;
@@ -445,6 +445,7 @@ export class SPEnv {
     if (fS && gd.bond(fS) && !new Set([...(slot.m.disabledBonds || []), ...(slot.m.staticInactiveBonds || []), ...(gd.modeInactiveBonds || [])]).has(fS)) {
       const t = gd.bond(fS).thresholds || [2]; N.S = fS; N.thS = this.natPlan.forceSTier === 1 ? t[0] : t[Math.min(1, t.length - 1)];
     } else if (this.natPlan.forceSTier === 1 && N.S) N.thS = (gd.bond(N.S).thresholds || [2])[0];
+    if (this.natPlan.forcePTier === 1) N.T2 = (gd.bond(N.P).thresholds || [3])[0]; // (P2 diag, teacher) aim P at tier 1 (3 distinct) only
     s.plan = { P: N.P, S: N.S };
   }
 
@@ -1551,9 +1552,11 @@ export class SPEnv {
     const heldB = (b) => new Set(ps.allChess().filter((p) => SPEnv._chessBonds(gd, p.id).includes(b)).map((p) => gd.baseIdOf(p.id)));
     if (st.bond && a >= ACT.SELL && a < ACT.REWARD) { const p = dec.owned?.[a - ACT.SELL]; if (p && SPEnv._chessBonds(gd, p.id).includes(st.bond) && heldB(st.bond).size <= n) { st.blockedSells++; return ACT.END; } }
     if (m.round > (E.until ?? 6)) return a;
-    const slots = ps.shop?.slots || [];
+    const slots = ps.shop?.slots || [], P = slot.seat.get(ps.playerId)?.plan?.P;
     for (const b of (st.bond ? [st.bond] : (E.bonds || ['visiShip', 'miraShip']))) {
       const h = heldB(b); if (h.size >= n) continue;
+      // engine: only an economy bond one of whose members the seat already holds as a P member (圣约送葬人 / 风笛 for 远见, 能天使 / 维娜 for 奇迹)
+      if (E.engine && !st.bond && ![...h].some((base) => SPEnv._chessBonds(gd, base).includes(P))) continue;
       for (let j = 0; j < slots.length; j++) {
         const sl = slots[j]; if (!sl || sl.kind !== 'chess' || sl.sold || !mask[ACT.BUY + j]) continue;
         if (!SPEnv._chessBonds(gd, sl.id).includes(b) || h.has(gd.baseIdOf(sl.id))) continue;
@@ -1590,6 +1593,7 @@ export class SPEnv {
       }
       if (T.arm === 'none' || !id) { x.grant = { arm: T.arm, bond: B, id: pick, tier, ok: false }; continue; }
       const p = ps.acquireChess(id, { source: 'diag', fromPool: false });
+      if (p && T.field) ps._lineupUidW = new Map([[p.uid, Number(T.field)]]); // patches/0005: legacy's lineup fields the granted unit
       x.grant = { arm: T.arm, bond: B, id, tier, ok: !!p };
     }
   }

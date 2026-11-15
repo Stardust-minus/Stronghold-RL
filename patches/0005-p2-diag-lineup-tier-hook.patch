@@ -2,7 +2,7 @@ diff --git a/server/match/bot.js b/server/match/bot.js
 index 3a19cd53..cd15c115 100644
 --- a/server/match/bot.js
 +++ b/server/match/bot.js
-@@ -619,6 +619,10 @@ function unitBase(m, piece, ctx) {
+@@ -619,6 +619,12 @@ function unitBase(m, piece, ctx) {
    if (c.attackKind === 'none' && !isHealer(c)) v -= 6;
    if (ctx.fly > 0 && hitsFly(c)) v += 2;
    if (ctx.model && !isHealer(c)) v += ARMOR_WEIGHT * (armorFit(ctx.model, c) - 0.6);
@@ -10,6 +10,8 @@ index 3a19cd53..cd15c115 100644
 +  // set only by tools/rl (env diagForce.lineupW); production, legacy and human seats never carry it
 +  const tw = ctx.ps && ctx.ps._lineupTierW;
 +  if (tw) v += (Number(tw[Math.max(1, Math.min(6, c.tier || 1))]) || 0) * (c.isGolden ? 1.9 : 1);
++  const uw = ctx.ps && ctx.ps._lineupUidW; // (RL diagnostics, off) per-piece extra lineup value (Map uid -> value), env diagForce.t2 only
++  if (uw && uw.has(piece.uid)) v += uw.get(piece.uid);
    return v;
  }
  
