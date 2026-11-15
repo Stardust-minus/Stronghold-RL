@@ -203,9 +203,20 @@ export class XPlacer {
     // extOf: the problem with their bench pieces appended); a lineup pick swaps bench <-> board, then places (needs a scorer trained on ext labels)
     p.ext = !!(o.pool && Number(o.pool.ext || 0)); p.lineupMargin = Number((o.pool && o.pool.lineupMargin) || 0);
     p.pool = o.pool && p.q ? createPool({ ...o.pool, lineup: p.ext ? Number(o.pool.lineup || 0) : 0, qnet: p.net }) : null;
+    // P2 (11-15) faModel <QNet json>: a second scorer (and its own pool) for the round-14 Final Assault only; every other round keeps `model`
+    if (o.faModel && p.q) { p.faNet = new QNetJS(JSON.parse(readFileSync(o.faModel, 'utf8'))); p.poolFA = p.pool ? createPool({ ...o.pool, lineup: p.ext ? Number(o.pool.lineup || 0) : 0, qnet: p.faNet }) : null; }
     return p;
   }
   apply(m, ps, slot, env, S) {
+    if (this.faNet) { // P2 faModel: swap in the FA scorer / pool at round 14; the other pool still observes the round ('prev')
+      const fa = m.round === m.gd.bossRound, sw = () => { [this.net, this.faNet] = [this.faNet, this.net]; [this.pool, this.poolFA] = [this.poolFA, this.pool]; };
+      if (this.poolFA && !fa) this.poolFA.observe(m, ps, `${slot.seed}:${ps.playerId}`);
+      if (!fa) return this._apply(m, ps, slot, env, S);
+      sw(); try { S.fa = (S.fa || 0) + 1; return this._apply(m, ps, slot, env, S); } finally { sw(); }
+    }
+    return this._apply(m, ps, slot, env, S);
+  }
+  _apply(m, ps, slot, env, S) {
     const boss = !m.wave;
     if (this.pool) { this._pkey = `${slot.seed}:${ps.playerId}`; if (this.rounds !== 'all' && (this.rounds === 'boss') !== boss) { this.pool.observe(m, ps, this._pkey); return; } }
     if (this.rounds !== 'all' && (this.rounds === 'boss') !== boss) return;
