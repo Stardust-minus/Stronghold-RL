@@ -281,7 +281,7 @@ if __name__ == '__main__':
     ap.add_argument('--act-log', action='store_true', help='per RL seat: applied actions, buys by kind, 机变 picks, bounty outcomes, items equipped (perMatch act)')
     ap.add_argument('--bounty-field', action='store_true', help="experiment: an RL seat's legacy layout models its own bounty spawns at normal rounds (env bountyField)")
     ap.add_argument('--version', default=None, help="game version (shared/versions.js id): act2autochess (default, 二期下), act2autochess@V2_1 (二期上), act3autochess@V3_1 (规程·序列Ⅰ)")
-    ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: which of legacy\'s pre-prep steps a policy seat keeps, e.g. {"self":false} (default commands, useCommand, self on; pager off)')
+    ap.add_argument('--legacy-pre', default=None, help='(0.4.0) env legacyPre JSON: which of legacy\'s 0.4.0 steps a policy seat keeps, e.g. {"self":false} or {"faHunt":true} (default commands, useCommand, self on; pager, faHunt off)')
     ap.add_argument('--seat-plan', action='store_true', help='(0.4.0) one round trip per prep for the policy seats (env seatPlanEcon: prep-start view of the others, own refresh table and streams, stop points counted)')
     ap.add_argument('--seat-plan-refreshes', type=int, default=None, help='with --seat-plan: refresh-table rows per shop level (seatPlan.js default 12)')
     ap.add_argument('--vocab-from', default=None, help="(0.4.0, transfer tests) encode with this version's vocabulary and dataId (env vocabFrom), e.g. a 二期下 model on --version act2autochess@V2_1")

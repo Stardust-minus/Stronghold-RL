@@ -60,11 +60,15 @@ export const PROCURE_ONLY = createBotPrepSteps({ arrangeSteps: none, equipItems:
 //     action; on 二期 no band has commands, so both are no-ops there), selfPlan yes (it only changes legacy's own half of
 //     the seat — lineup and the keep rules while arranging — toward the seat's focus, which for a natPlan seat is P's band
 //     bond = P; legacy itself arranges this way since 0.4.0), pagerUse no (procurement: it equips the module to roll a
-//     same-bond offer and takes it, a reward decision of the policy; the item stays for legacy's equip step).
-//   PRE_NAT (natPlan.teacher 'nat', a route bot, not production legacy): commands only, so the BC teacher procures as before.
-export const PRE_LEGACY = Object.freeze({ commands: true, useCommand: true, self: true, pager: true });
-export const PRE_MODEL = Object.freeze({ commands: true, useCommand: true, self: true, pager: false });
-export const PRE_NAT = Object.freeze({ commands: true, useCommand: true, self: false, pager: false });
+//     same-bond offer and takes it, a reward decision of the policy; the item stays for legacy's equip step), and faHunt no:
+//     0.4.0's resolveTemp (prepEnd, so inside LAYOUT_ONLY) runs §37.67's Final Assault item hunt for every bot seat — it sells
+//     the bench and spends the funds on refreshes and damage items after the layout — which is procurement, the policy's
+//     (LAYOUT_ONLY = legacy with its procurement off). faHunt true gives it back (a recipe choice; measured in PORT/REPORT).
+//   PRE_NAT (natPlan.teacher 'nat', a route bot, not production legacy): commands only, so the BC teacher procures as before
+//     (its prepEnd keeps the hunt, as production's bots do).
+export const PRE_LEGACY = Object.freeze({ commands: true, useCommand: true, self: true, pager: true, faHunt: true });
+export const PRE_MODEL = Object.freeze({ commands: true, useCommand: true, self: true, pager: false, faHunt: false });
+export const PRE_NAT = Object.freeze({ commands: true, useCommand: true, self: false, pager: false, faHunt: true });
 
 // Rewards are mostly the team's (the owner's call of 2026-11-11: no learning to sacrifice a teammate): per decision,
 // round × (team share of rounds reached + own share) − lp × (team share of LP lost + own share) / starting LP; a win +win.
@@ -157,7 +161,7 @@ export class SPEnv {
     // read from disk, never installed (the process plays its own version)
     this.vocabGd = o.vocabFrom && o.vocabFrom !== this.version ? new GameData(loadData(versionDataDir(o.vocabFrom), { log: { warn() {}, error() {}, info() {} },
       expected: o.vocabFrom === DEFAULT_VERSION ? DATA_FILES : VERSION_DATA_FILES })) : null;
-    // legacy's pre-prep steps a policy seat keeps (PRE_MODEL, above); o.legacyPre { commands, useCommand, self, pager } overrides
+    // legacy's pre-prep steps a policy seat keeps (PRE_MODEL, above); o.legacyPre { commands, useCommand, self, pager, faHunt } overrides
     this.legacyPre = Object.freeze({ ...PRE_MODEL, ...(o.legacyPre || {}) });
     this.envs = Math.max(1, o.envs | 0 || 8);
     this.setConfigs(o.configs || ['solo:NORMAL']);
