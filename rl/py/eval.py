@@ -34,7 +34,7 @@ def run(a, policy=None):
                     **({'bossSpatial': json.loads(a.boss_spatial)} if getattr(a, 'boss_spatial', None) else {}),
                     **({'xPlace': json.loads(a.xplace)} if getattr(a, 'xplace', None) else {}),
                     **({'xLabel': json.loads(a.xlabel)} if getattr(a, 'xlabel', None) else {}),
-                    **({'natPlan': json.loads(a.nat_plan)} if getattr(a, 'nat_plan', None) else {}), **({'bountyField': True} if getattr(a, 'bounty_field', False) else {}),
+                    **({'natPlan': json.loads(a.nat_plan)} if getattr(a, 'nat_plan', None) else {}), **({'bondW': json.loads(a.bond_w)} if getattr(a, 'bond_w', None) else {}), **({'bountyField': True} if getattr(a, 'bounty_field', False) else {}),
                     **({'bandPolicy': {'share': a.band_policy, 'uniform': False, **({'planProb': a.plan_prob} if getattr(a, 'plan_prob', None) is not None else {})}} if a.band_policy > 0 and policy is not None else {}),
                     **({'bossRehearsal': a.boss_rehearsal} if a.boss_rehearsal is not None else {}),
                     **({'mateRehearsal': a.mate_rehearsal} if a.mate_rehearsal is not None else {}),
@@ -248,6 +248,7 @@ if __name__ == '__main__':
     ap.add_argument('--xplace', default=None, help='xplace: env xPlace JSON {"model": <xplace model JSON>, "rounds": "all|normal|boss"} (learned layout policy, no sims)')
     ap.add_argument('--nat-plan', default=None, help='NAT arm: env natPlan JSON (plan obs block + terms); a NAT checkpoint needs it (its obs has the plan block)')
     ap.add_argument('--act-log', action='store_true', help='per RL seat: applied actions, buys by kind, 机变 picks, bounty outcomes, items equipped (perMatch act)')
+    ap.add_argument('--bond-w', default=None, help='(P2) env bondW JSON (reward weights; only matters for reward bookkeeping in evals)')
     ap.add_argument('--diag-log', action='store_true', help='(P2 diag) with --bond-log: bond strip, board / hand tiers, funds and layers by source, policy prep shop stats (env diagLog)')
     ap.add_argument('--diag-force', default=None, help='(P2 diag) env diagForce JSON: econ {bonds,n,until} | t2 {round,arm,bonds}; interventions, diagnostics only')
     ap.add_argument('--bounty-field', action='store_true', help="experiment: an RL seat's legacy layout models its own bounty spawns at normal rounds (env bountyField)")

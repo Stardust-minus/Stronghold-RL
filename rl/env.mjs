@@ -74,16 +74,24 @@ export function bondRow(gd, ps) {
     // contention (coop4ai): operator base ids held (board, hand, temp) and the normal (not yet merged) copies among them
     ...(() => { const ch = ps.allChess(); return { ops: [...new Set(ch.map((p) => gd.baseIdOf(p.id)))], unmerged: ch.filter((p) => !gd.isGolden(p.id)).length, elites: ch.filter((p) => gd.isGolden(p.id)).length }; })() };
 }
-export function bondTerms(gd, bonds, uncapped = false) {
+/** (P2) bondW { <bondId>: [wT, wS, R, wT2, wS2] }: a bond's weight in the tier term T / the stacking term S, wT2 / wS2 after
+ *  round R (null R: always wT / wS). Missing bond: 1 / 1. Used by the shaping and the R2 layer reward only (off by default). */
+export function bondWeights(W, id, round) {
+  const w = W && W[id]; if (!w) return [1, 1];
+  const late = w[2] !== null && w[2] !== undefined && (round || 0) > w[2];
+  return late ? [w[3] ?? w[0] ?? 1, w[4] ?? w[1] ?? 1] : [w[0] ?? 1, w[1] ?? 1];
+}
+export function bondTerms(gd, bonds, uncapped = false, W = null, round = 0) {
   let T = 0, S = 0;
   for (const b of bonds || []) {
     const max = Array.isArray(b.thresholds) && b.thresholds.length ? b.thresholds.length : 1;
     const tier = b.active ? Math.min(b.tier || 0, max) : 0;
-    T += tier / max;
+    const [wT, wS] = W ? bondWeights(W, b.bondId, round) : [1, 1];
+    T += wT * tier / max;
     if (!tier) continue;
     const rec = gd.bond(b.bondId);
     if (!rec || rec.noStack || !(rec.perStackParams || []).length) continue;
-    const layers = Number(b.layers) || 0;
+    const layers = (Number(b.layers) || 0) * wS;
     if (uncapped) { S += layers / 100; continue; } // R2 (11-12): uncapped, Σ stacking-bond layers / 100
     const next = (rec.layerMilestones || []).map((x) => Number(x.layer)).filter((x) => x > layers).sort((x, y) => x - y)[0];
     const ref = next || ((rec.layerMilestones || []).length ? 0 : STACK_REF);
@@ -246,6 +254,12 @@ export class SPEnv {
     // Assault start, + `sec` if S (free: any class stacking bond) was active there with >= secLayers layers; and the potential
     // phiCount x min(P on board, 6) / 6 + phiLayers x P layers / 100 (free: the best nation) inside the shaping term.
     this.natPlan = o.natPlan ? { phase: 'forced', bonus: 1.5, sec: 0.5, secLayers: 40, phiCount: 0.5, phiLayers: 0.3, ...o.natPlan } : null;
+    // (P2, all off by default) natPlan.phiSLayers: + phiSLayers x S layers / 100 in Φ (S active); phiSCount: + phiSCount x min(S on board,
+    // thS) / thS (thS = S's top threshold, 3 for 精准 / 奥术 / 不屈 / 助力 / 坚守); secT2: + secT2 at the FA start if S (a two-tier bond) is at
+    // tier 2; econFund: + econFund per fund the economy bonds produce (远见 / 奇迹 milestone funds read off the bondaddon counters, 奇迹
+    // free refreshes x the refresh price x econRefresh (default 1), 远见 price discounts); pairs { P: [S, ...] }: the S candidates of P
+    // (first live one; else the route bots' table). bondW (top level): per-bond weights in the shaping T / S terms and the R2 layer reward.
+    this.bondW = o.bondW || null;
     // (N5) natPlan.teacher 'nat' (teacher mode): RL seats procure with the route bots' nat bot toward their plan nation (natSetup + NAT_PROCURE_ONLY)
     this.natTeach = !!(this.natPlan && this.natPlan.teacher === 'nat' && this.mode === 'teacher');
     // teammate proxy pool (11-13, co-op proxies; off): the human seats are driven by tools/rl/proxies.mjs kinds instead of
@@ -393,7 +407,7 @@ export class SPEnv {
   _humanNat(slot, ps) { return slot.humans.size ? humanBonds(slot.m.gd, slot.m.publicView(), ps.playerId, slot.humans) : new Set(); }
 
   /** (N5) the route bots' community secondary for P (first live bond of its PAIRS list), or null. */
-  _pairS(m, P) { const off = new Set([...(m.disabledBonds || []), ...(m.staticInactiveBonds || [])]); return (M_PAIRS[P] || []).find((b) => !off.has(b)) || null; }
+  _pairS(m, P) { const off = new Set([...(m.disabledBonds || []), ...(m.staticInactiveBonds || [])]); return (this.natPlan?.pairs?.[P] || M_PAIRS[P] || []).find((b) => !off.has(b)) || null; }
 
   /** (N5) natPlan.assign 'auto': P = the first allowed (live with `live`) nation in the route bots' value order (recipes-M.json rank);
    *  'mix': a uniformly random allowed nation with probability mixP (default 0.5), else 'auto'. S = the route bots' pair (fallback: the
@@ -425,7 +439,12 @@ export class SPEnv {
       s.steps++; (s.hsPlans ||= new Set()).add(-1);
     }
     const plan = this._assignPlan(slot, ps);
-    const N = natSetup(slot.m, ps, plan.P);
+    const N = natSetup(slot.m, ps, this.natPlan.forceP || plan.P);
+    // (P2 diag, teacher only) natPlan.forceS: the bot's S (its procurement target, tier-2 threshold unless forceSTier 1) when live
+    const fS = this.natPlan.forceS || (this.natPlan.pairs?.[N.P] ? this._pairS(slot.m, N.P) : null), gd = slot.m.gd;
+    if (fS && gd.bond(fS) && !new Set([...(slot.m.disabledBonds || []), ...(slot.m.staticInactiveBonds || []), ...(gd.modeInactiveBonds || [])]).has(fS)) {
+      const t = gd.bond(fS).thresholds || [2]; N.S = fS; N.thS = this.natPlan.forceSTier === 1 ? t[0] : t[Math.min(1, t.length - 1)];
+    } else if (this.natPlan.forceSTier === 1 && N.S) N.thS = (gd.bond(N.S).thresholds || [2])[0];
     s.plan = { P: N.P, S: N.S };
   }
 
@@ -532,9 +551,18 @@ export class SPEnv {
   }
 
   _natPhi(bonds, plan) {
-    const t = SPEnv._bv(bonds, this._natTarget(bonds, plan));
-    return this.natPlan.phiCount * Math.min(t.count, 6) / 6 + this.natPlan.phiLayers * t.layers / 100;
+    const t = SPEnv._bv(bonds, this._natTarget(bonds, plan)), N = this.natPlan;
+    let phi = N.phiCount * Math.min(t.count, 6) / 6 + N.phiLayers * t.layers / 100;
+    if ((N.phiSLayers || N.phiSCount) && plan.S) { // (P2) the secondary's own potential
+      const sv = SPEnv._bv(bonds, plan.S);
+      if (N.phiSLayers && sv.active) phi += N.phiSLayers * sv.layers / 100;
+      if (N.phiSCount) { const th = this._sTop(plan.S); phi += N.phiSCount * Math.min(sv.count, th) / th; }
+    }
+    return phi;
   }
+
+  /** (P2) S's top threshold (3 for the two-tier class bonds, 2 for 灵巧 / 迅捷 / 突袭). */
+  _sTop(S) { const gd = this.encoder?.gd || this.slots.find(Boolean)?.m.gd; const t = gd?.bond(S)?.thresholds || [2]; return t[t.length - 1] || 2; }
 
   _planObs(bonds, plan, out, o, view = null) {
     const N = this._natBonds(this.encoder.gd), NB = this.encoder.vocab.bondIds.length;
@@ -597,7 +625,7 @@ export class SPEnv {
       const bonds = ps.privateView().bonds || [], P = SPEnv._bv(bonds, s.plan.P), S = s.plan.S ? SPEnv._bv(bonds, s.plan.S) : null;
       let bn = null, bv = null; for (const n of N.nations) { const v = SPEnv._bv(bonds, n); if (!bv || v.tier * 100 + v.count > bv.tier * 100 + bv.count) { bv = v; bn = n; } }
       let bs = null, bsv = null; for (const c of N.classes) { const v = SPEnv._bv(bonds, c); if (v.active && (!bsv || v.layers > bsv.layers)) { bsv = v; bs = c; } }
-      at.set(pid, { P: s.plan.P, S: s.plan.S, pTier: P.tier, pCount: P.count, pLayers: P.layers, sActive: !!S?.active, sLayers: S?.layers || 0,
+      at.set(pid, { P: s.plan.P, S: s.plan.S, pTier: P.tier, pCount: P.count, pLayers: P.layers, sActive: !!S?.active, sLayers: S?.layers || 0, sTier: S?.tier || 0,
         bestNat: bn, bestNatTier: bv?.tier || 0, bestSec: bs, bestSecLayers: bsv?.layers || 0 });
     }
   }
@@ -607,7 +635,8 @@ export class SPEnv {
     const f = slot.natFA?.get(pid), N = this.natPlan; if (!f) return 0;
     const free = N.phase === 'free', natOk = free ? f.bestNatTier >= 2 : f.pTier >= 2;
     const secOk = free ? f.bestSecLayers >= N.secLayers : f.sActive && f.sLayers >= N.secLayers;
-    return (natOk ? N.bonus * (0.5 + 0.5 * faShare) : 0) + (secOk ? N.sec : 0);
+    const t2 = N.secT2 && !free && f.sTier >= 2 && (this._sTop(f.S) >= 3) ? N.secT2 : 0; // (P2)
+    return (natOk ? N.bonus * (0.5 + 0.5 * faShare) : 0) + (secOk ? N.sec : 0) + t2;
   }
 
   _buf(n) {
@@ -773,6 +802,7 @@ export class SPEnv {
     }
     if (this.actLog) this._actInstrument(slot);
     if (this.diagLog || this.diagForce) this._diagInstrument(slot);
+    if (this.natPlan?.econFund) this._econInstrument(slot);
     if (this.timing) { // battle stepping time, rehearsal fields ('r:…') apart from real battles (as tools/botbench.mjs)
       const timing = this.timing, nb = slot.m.newBattle.bind(slot.m);
       slot.m.newBattle = (opts) => {
@@ -1391,6 +1421,37 @@ export class SPEnv {
     }
   }
 
+  // ---- (P2) natPlan.econFund: the funds the economy bonds produce, paid as reward at the next decision ----
+  _econInstrument(slot) {
+    const m = slot.m, env = this;
+    for (const pid of slot.rl) {
+      const ps = m.players.get(pid); if (!ps) continue;
+      const rf = ps.refresh;
+      ps.refresh = function (...a) {
+        const free = this.shop.freeRefreshes > 0, mira = !!this.bonds?.miraShip?.active, price = this.gd.refreshPrice, r = rf.apply(this, a);
+        if (!(r && r.error) && free && mira) { const s = slot.seat.get(pid); if (s) s.econSaved = (s.econSaved || 0) + (env.natPlan.econRefresh ?? 1) * (Number(price) || 0); }
+        return r;
+      };
+    }
+    const disp = m.dispatch;
+    m.dispatch = function (ps, hook, ev, ...rest) {
+      if (hook === 'onBuy' && ps && ev?.slot && ev.kind === 'chess' && slot.rl.has(ps.playerId) && (ps.counters?.['bondaddon:visi:disc'] || 0) > 0) {
+        const d = (ev.slot.basePrice || 0) - (ev.price || 0); if (d > 0) { const s = slot.seat.get(ps.playerId); if (s) s.econSaved = (s.econSaved || 0) + d; }
+      }
+      return disp.call(this, ps, hook, ev, ...rest);
+    };
+  }
+
+  _econPay(slot, ps, s) {
+    const gd = slot.m.gd, c = ps.counters || {};
+    if (!this._coin) { const coin = (b) => { const bf = (gd.bond(b)?.buffs || []).find((x) => x && x.key === 'bond_layer_gain_coin'); return bf ? Number(bf.bb?.count ?? bf.bbStr?.count) || 0 : 0; };
+      this._coin = { visi: coin('visiShip'), mira: coin('miraShip') }; }
+    const funds = (c['bondaddon:visi:paid'] || 0) * this._coin.visi + (c['bondaddon:mira:paid'] || 0) * this._coin.mira + (s.econSaved || 0);
+    const d = funds - (s.econSeen || 0); s.econSeen = funds;
+    if (!(d > 0)) return 0;
+    const v = d * this.natPlan.econFund; s.econR = (s.econR || 0) + v; return v;
+  }
+
   // ---- (P2 diag) diagLog / diagForce: see the constructor ----
   _diagRec(slot, pid) {
     const all = (slot.dg ||= new Map());
@@ -1585,7 +1646,7 @@ export class SPEnv {
     for (const pid of slot.rl) {
       const s = slot.seat.get(pid), ps = m.players.get(pid);
       if (!s || !s.R2 || !ps || !alive.has(ps)) continue;
-      const cur = Math.round(bondTerms(m.gd, ps.privateView().bonds, true).S * 100);
+      const cur = Math.round(bondTerms(m.gd, ps.privateView().bonds, true, this.bondW, m.round).S * 100);
       if (s.layerHW === undefined) { s.layerHW = cur; s.ev.layerHW = cur; s.ev.layerHW0 = cur; continue; } // first prep end seen (a late start keeps its layers)
       if (cur > s.layerHW) { const v = this.R2.layer * (cur - s.layerHW); s.bonus += v; s.R2.layer += v; s.layerHW = cur; s.ev.layerHW = cur; }
     }
@@ -1776,7 +1837,7 @@ export class SPEnv {
         reward = base + win + faT + faO + elim + shapeEnd + nb;
         if (rl) res.seats[res.seats.length - 1].r2 = { ...c, shape: (s.shape || 0), ev: { ...s.ev, ownFa: own, eliminated: p.eliminatedRound ?? null, cleared } };
       } else reward = this._reward(s, m, round, Math.max(0, p.lp || 0)) + (p.victory ? R.win : 0) + R.fa * faShare + shapeEnd;
-      if (rl && this.natPlan && s.plan) res.seats[res.seats.length - 1].nat = { ...s.plan, fa: slot.natFA?.get(p.playerId) || null, bonus: this._natBonus(slot, p.playerId, faShare), phase: this.natPlan.phase, ...(s.natMs ? { dense: +s.natMs.sum.toFixed(3) } : {}), ...(s.natReplans ? { replans: s.natReplans } : {}) };
+      if (rl && this.natPlan && s.plan) res.seats[res.seats.length - 1].nat = { ...s.plan, fa: slot.natFA?.get(p.playerId) || null, bonus: this._natBonus(slot, p.playerId, faShare), phase: this.natPlan.phase, ...(s.natMs ? { dense: +s.natMs.sum.toFixed(3) } : {}), ...(s.natReplans ? { replans: s.natReplans } : {}), ...(s.econR ? { econR: +s.econR.toFixed(4) } : {}) };
       const t = { traj: s.traj, reward, win: p.victory ? 1 : 0, round, lp: p.lp || 0, config: slot.ci, steps: s.steps, faShare,
         rRound: s.cRound || 0, rLp: s.cLp || 0, shape: s.shape || 0, seedOffset: slot.seed - this.seed,
         ...(s.R2 ? { r2: [s.R2.win, s.R2.faTeam, s.R2.faOwn, s.R2.leak, s.R2.save, s.R2.lp, s.R2.elim, s.R2.layer, s.shape || 0] } : {}) };
@@ -1840,6 +1901,7 @@ export class SPEnv {
         }
       }
       if (this.natPlan?.dense && s.plan) this.rew[k] += this._natDense(s, r.own?.bonds);
+      if (this.natPlan?.econFund && s.plan) this.rew[k] += this._econPay(slot, ps, s); // (P2)
       if (this.infoGuard) {
         m._rlPath = null;
         const pub = r.pub || {}; if (this.visibleOnly && !(pub.hiddenRound && (pub.round || 0) >= pub.hiddenRound) && this.obs[k * D + this.encoder.lay.blocks.extra.offset + 2] !== 0) this.infoGuard.hiddenBoss++;
@@ -1858,7 +1920,7 @@ export class SPEnv {
       if (this.timing) { const t = this.timing[m.round || 0] ||= { prep: 0, battle: 0, other: 0, teach: 0, encode: 0, decisions: 0 };
         t.encode += performance.now() - te0; t.decisions++; }
       if (this.shaping) {
-        const { T, S } = bondTerms(m.gd, r.own.bonds, this.shaping.uncapped);
+        const { T, S } = bondTerms(m.gd, r.own.bonds, this.shaping.uncapped, this.bondW, m.round);
         const phi = this.shaping.wTier * T + this.shaping.wStack * S + (this.natPlan && s.plan ? this._natPhi(r.own.bonds, s.plan) : 0);
         if (s.phi !== undefined) { const sh = this.shaping.gamma * phi - s.phi; this.rew[k] += sh; s.shape = (s.shape || 0) + sh; }
         s.phi = phi;

@@ -98,6 +98,7 @@ ap.add_argument('--strict-preview', action='store_true', help='strict preview fo
 ap.add_argument('--xplace', default=None, help='xplace: env xPlace JSON (learned layout scorer, no sims), training envs and in-run evals')
 ap.add_argument('--picker-head', default=None, help='boss-round layout picker in the training envs and in-run evals (env pickerHead; with --picker-trunk, a frozen JS trunk export; boss rehearsal 0)')
 ap.add_argument('--picker-trunk', default=None); ap.add_argument('--picker-k', type=int, default=8)
+ap.add_argument('--bond-w', default=None, help='(P2) env bondW JSON {bondId: [wT, wS, R, wT2, wS2]}: per-bond weights in the shaping T / S terms and the R2 layer reward (wT2 / wS2 after round R)')
 ap.add_argument('--nat-plan', default=None, help='(11-13) NAT arm: env natPlan JSON (plan pair obs block, national / secondary terms, potential); in-run evals too')
 ap.add_argument('--visible-only', action='store_true', help='deploy information set for the RL seats (env visibleOnly), in training and in-run evals')
 ap.add_argument('--lp-obs', default=None, help="own-LP obs field for every seat: 'raw' (raw LP) or a scale k on lp / lp0 (env lpObs)")
@@ -213,7 +214,7 @@ envs = [NodeEnv({'envs': a.envs, 'configs': STAGES[0]['configs'], 'seed': 1_000_
                  **({'pickerHead': {'head': a.picker_head, 'trunk': a.picker_trunk, 'K': a.picker_k}} if a.picker_head else {}),
                  **({'normalPicker': {'head': a.npicker_head, 'K': a.npicker_k, 'from': a.npicker_from, 'to': a.npicker_to, **({'mode': a.npicker_mode} if a.npicker_mode else {}), **({'margin': a.npicker_margin} if a.npicker_margin is not None else {})}} if a.npicker_head else {}),
                  **({'xPlace': json.loads(a.xplace)} if a.xplace else {}),
-                 **({'natPlan': json.loads(a.nat_plan)} if a.nat_plan else {}),
+                 **({'natPlan': json.loads(a.nat_plan)} if a.nat_plan else {}), **({'bondW': json.loads(a.bond_w)} if getattr(a, 'bond_w', None) else {}),
                  **({'humanProxy': json.loads(a.human_proxy)} if getattr(a, 'human_proxy', None) else {}),
                  **({'snapCollect': {'prob': a.snap_collect}, 'snapStart': {'frac': a.snap_start}} if a.snap_start > 0 else {}),
                  **({'bandPolicy': {'share': a.band_policy}} if a.band_policy > 0 else {}),
