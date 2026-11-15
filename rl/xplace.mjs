@@ -3,10 +3,10 @@
 // (tile, facing) per fielded piece in the featurizer's canonical order, then legacy's own plan application (tokens too).
 import { readFileSync } from 'node:fs';
 import { TILES } from './spec.mjs';
-import { xPlaceProblemForTraining, applyPlanForPicker, LayoutPlan, layoutCandidatesForPicker, xPerturbForTraining } from '../../server/match/bot.js';
+import { xPlaceProblemForTraining, applyPlanForPicker, LayoutPlan, layoutCandidatesForPicker, xPerturbForTraining, xApplyLineupForTraining } from '../../server/match/bot.js';
 import { xFeaturize, xAssignOf, xCandFeatures, DIR_VEC } from './xfeat.mjs';
 import { pickerRow } from './picker.mjs';
-import { createPool } from './xpool.mjs'; // X9: o.pool (off by default)
+import { createPool, extOf } from './xpool.mjs'; // X9: o.pool (off by default); P2: extOf (pool.ext, lineup-aware features)
 
 const DIRS = ['UP', 'RIGHT', 'DOWN', 'LEFT'], R0 = 9, C0 = 3, NR = 4, NC = 7;
 const idx = (r, c) => (r >= R0 && r < R0 + NR && c >= C0 && c < C0 + NC ? (r - R0) * NC + (c - C0) : TILES);
@@ -199,7 +199,10 @@ export class XPlacer {
     p.ens = Number(o.ens) || 0; // > 0: Q z-score + ens x the env's boss picker head z-score over the picker's own K candidates
     // X9 pool { ...xpool options }: argmax Q over the deploy-legal pool (xpool.mjs: legacy K, generator, stacking templates, last round's
     // board refitted, one-step edits of Q's pick; lineup variants are not featurizable and stay off); no sims. Replaces K / pert / gen / ens.
-    p.pool = o.pool && p.q ? createPool({ ...o.pool, lineup: 0, qnet: p.net }) : null;
+    // P2 (11-15) pool.ext 1: the lineup variants (pool.lineup / lineupT) stay in and are scored on the lineup-aware features (xpool
+    // extOf: the problem with their bench pieces appended); a lineup pick swaps bench <-> board, then places (needs a scorer trained on ext labels)
+    p.ext = !!(o.pool && Number(o.pool.ext || 0));
+    p.pool = o.pool && p.q ? createPool({ ...o.pool, lineup: p.ext ? Number(o.pool.lineup || 0) : 0, qnet: p.net }) : null;
     return p;
   }
   apply(m, ps, slot, env, S) {
@@ -218,6 +221,7 @@ export class XPlacer {
     }
     S.decisions++; S.pieces += X.n;
     if (!plan) return;
+    if (plan.lineup) { const ok = xApplyLineupForTraining(m, ps, plan.lineup, plan.plan); S.changed++; S.lineup = (S.lineup || 0) + 1; if (!ok) S.lineupFail = (S.lineupFail || 0) + 1; return; }
     const a = xAssignOf(X, plan); let moved = 0;
     a.forEach(([t, dd], i) => { if (X.cur[i * 2] !== t || X.cur[i * 2 + 1] !== dd) moved++; });
     if (moved) { applyPlanForPicker(m, ps, P.chosen, plan); S.changed++; S.moved += moved; }
@@ -227,6 +231,18 @@ export class XPlacer {
     if (this.pool) { // X9: the deploy-legal pool (observe after the build: 'prev' = the previous round's board)
       const R = this.pool.build(m, ps, P, X, this._pkey); this.pool.observe(m, ps, this._pkey);
       if (!R || R.cands.length < 2) return null;
+      const XE = this.ext ? extOf(m, ps, R, { lp0: env?._seat(slot, ps)?.lp0 }) : null;
+      if (XE) { // P2: every candidate the lineup-aware features cover, scored on them
+        const h16 = (a) => Float32Array.from(Float16Array.from(a)), idx = R.cands.map((c, j) => j).filter((j) => R.cands[j].li == null || XE.ok.has(R.cands[j].li));
+        const chosenOf = (c) => (c.li != null ? R.lineups[c.li] : P.chosen), plans = idx.map((j) => R.cands[j].plan);
+        const cfs = idx.map((j) => (this.net.cfg.cf ? h16(xCandFeatures(m, ps, chosenOf(R.cands[j]), R.cands[j].plan, plans[0])) : null));
+        const Q = this.net.score(XE.X, this.net.encode(XE.X), plans.map((pl) => xAssignOf(XE.X, pl)), cfs);
+        let best = 0; for (let j = 1; j < Q.length; j++) if (Q[j] > Q[best]) best = j;
+        const c = R.cands[idx[best]];
+        S.cands = (S.cands || 0) + plans.length; S.poolSrc = S.poolSrc || {}; S.poolSrc[c.src] = (S.poolSrc[c.src] || 0) + 1; S.ext = (S.ext || 0) + 1;
+        if (best === 0 || Q[best] - Q[0] <= this.margin) return null;
+        return c.li != null ? { plan: c.plan, lineup: R.lineups[c.li] } : plans[best];
+      }
       const plans = R.cands.filter((c) => c.li == null).map((c) => c.plan), Q = this.pool.score(m, ps, P, X, plans, this.net);
       let best = 0; for (let j = 1; j < Q.length; j++) if (Q[j] > Q[best]) best = j;
       S.cands = (S.cands || 0) + plans.length; S.poolSrc = S.poolSrc || {}; const sr = R.cands.filter((c) => c.li == null)[best].src; S.poolSrc[sr] = (S.poolSrc[sr] || 0) + 1;

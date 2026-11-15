@@ -10,14 +10,16 @@
 //   puct — pool members as root children (prior softmax(z(Q))), one-step edits as children with progressive widening
 //          (ceil(1.5 sqrt N)), PUCT c 1.5 on values / 10; the pick is the best evaluated leaf
 // o: { out, pool {..createPool opts}, q (prior QNet json), budgets [64, 256], teachers ['hc', 'cem', 'puct'], seeds 2,
-//      hseeds 3, rounds 'boss', play ('cur' | '<teacher><budget>' | 'best'), storeObs, cfg, maxMs }
+//      hseeds 3, rounds 'boss', play ('cur' | '<teacher><budget>' | 'best'), storeObs, cfg, maxMs, ext }
+// P2 ext 1: when the pool has lineup variants, the record's features are those of the problem with the lineups' bench pieces
+// appended (xpool extOf) and every lineup candidate it covers is featurizable (in `cands`, with `li`); rec.ext = extra pieces.
 import { appendFileSync, writeFileSync, openSync, writeSync, closeSync, existsSync, statSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { xPlaceProblemForTraining, xRehearseForTraining, applyPlanForPicker, xApplyLineupForTraining } from '../../server/match/bot.js';
 import { xFeaturize, xAssignOf, xCandFeatures } from './xfeat.mjs';
 import { QNetJS } from './xplace.mjs';
 import { TILES, DIRS, tileRC } from './spec.mjs';
-import { createPool, layoutOps, sigOf, rngOf, planOfAssign } from './xpool.mjs';
+import { createPool, layoutOps, sigOf, rngOf, planOfAssign, extOf } from './xpool.mjs';
 import { bossPoolHp } from '../../server/match/finalAssault.js'; // X10: the FA pool max HP for the win objective
 
 const UCLIP = 30;
@@ -33,7 +35,7 @@ function util(boss, s, s0) { // = xtrain.util (boss: leaks x10, leader damage sh
 export function createTeachHook(env, o = {}) {
   const OUT = o.out; if (!OUT) throw new Error('xteach: out required');
   const NS = Number(o.seeds ?? 2), HS = Number(o.hseeds ?? 3), BUD = (o.budgets || [64, 256]).map(Number), TEACH = o.teachers || ['hc', 'cem', 'puct'];
-  const ROUNDS = o.rounds || 'boss', PLAY = o.play || 'cur', STORE_OBS = !!o.storeObs, cfg = o.cfg || null;
+  const ROUNDS = o.rounds || 'boss', PLAY = o.play || 'cur', STORE_OBS = !!o.storeObs, cfg = o.cfg || null, EXT = !!Number(o.ext || 0);
   const pool = createPool(o.pool || {}), PRIOR = o.q ? QNetJS.load(o.q) : null;
   // X10 o.win { solo: [a, b], coop4h1: [a, b], other }: the teachers' objective and every reported utility become the picker's win utility,
   // 100 x mean over seeds of sigmoid(a + b x share) minus the same for the current layout; share = rehearsal leader damage / the FA pool
@@ -183,16 +185,18 @@ export function createTeachHook(env, o = {}) {
     const hw0 = WIN && HS ? wv(cands[0].hs.slice(0, HS)) : null;
     for (const x of Object.values(teach)) if (x && x.pick != null) { x.h = WIN ? (HS ? 100 * (wv(cands[x.pick].hs.slice(0, HS)) - hw0) : null) : util(boss, mean(cands[x.pick].hs.slice(0, HS)), h0); x.src = cands[x.pick].src; }
     // record (xtrain-compatible: featurizable candidates in `cands`, lineup variants in `lcands`)
-    const fi = cands.map((c, j) => j).filter((j) => cands[j].li == null), lj = cands.map((c, j) => j).filter((j) => cands[j].li != null);
+    const XE = EXT ? extOf(m, ps, R, { lp0: seat?.lp0 }, 12, false) : null, XR = XE ? XE.X : X0; // P2 ext: lineup-aware features
+    const featOk = (j) => cands[j].li == null || (XE && XE.ok.has(cands[j].li));
+    const fi = cands.map((c, j) => j).filter(featOk), lj = cands.map((c, j) => j).filter((j) => !featOk(j));
     const remap = new Map(fi.map((j, q) => [j, q]));
     const tch = Object.fromEntries(Object.entries(teach).map(([k, x]) => [k, { ...x, pick: x.pick == null ? null : (remap.has(x.pick) ? remap.get(x.pick) : -1 - lj.indexOf(x.pick)) }]));
     const play = PLAY === 'cur' ? 0 : PLAY === 'best' ? ob : (teach[PLAY]?.pick ?? 0);
-    const [off, len] = writeBin([X0.fp, X0.ft, X0.fe, X0.fg, X0.ids, X0.legal, X0.cur]);
+    const [off, len] = writeBin([XR.fp, XR.ft, XR.fe, XR.fg, XR.ids, XR.legal, XR.cur]);
     const pk = remap.has(ob) ? remap.get(ob) : 0;
-    const rec = { salt: 1, nkey: 'd', teach: 1, seed: slot.seed, cfg: cfg || slot.cfg?.name, round: m.round, pid: ps.playerId, boss, n: X0.n, v: X0.version, vh: X0.vocabHash,
-      dims: X0.dims, bin: [off, len], pick: pk, val: [0, pk], NS, HS, poolN: R.cands.length, tch,
-      cands: fi.map((j) => ({ a: xAssignOf(X0, cands[j].plan), src: cands[j].src, s: cands[j].s.slice(0, NS).map(pack), hs: cands[j].hs.length ? cands[j].hs.map(pack) : undefined,
-        f: Array.from(xCandFeatures(m, ps, R.chosen, cands[j].plan, cands[0].plan), (x) => +x.toFixed(4)) })),
+    const rec = { salt: 1, nkey: 'd', teach: 1, seed: slot.seed, cfg: cfg || slot.cfg?.name, round: m.round, pid: ps.playerId, boss, n: XR.n, v: XR.version, vh: XR.vocabHash,
+      dims: XR.dims, bin: [off, len], pick: pk, val: [0, pk], NS, HS, poolN: R.cands.length, tch, ...(XE ? { ext: XE.extra, n0: X0.n } : {}),
+      cands: fi.map((j) => ({ a: xAssignOf(XR, cands[j].plan), src: cands[j].src, ...(cands[j].li != null ? { li: cands[j].li } : {}), s: cands[j].s.slice(0, NS).map(pack), hs: cands[j].hs.length ? cands[j].hs.map(pack) : undefined,
+        f: Array.from(xCandFeatures(m, ps, chosenOf(cands[j]), cands[j].plan, cands[0].plan), (x) => +x.toFixed(4)) })),
       lcands: lj.map((j) => ({ li: cands[j].li, src: cands[j].src, s: cands[j].s.slice(0, NS).map(pack), hs: cands[j].hs.length ? cands[j].hs.map(pack) : undefined })),
       lineups: R.lineups.map((arr) => arr.map((p) => p.id)), poolSims, ...(wmeta ? { win: wmeta } : {}), nsim, ms: Math.round(performance.now() - t0) };
     appendFileSync(OUT + '.jsonl', JSON.stringify(rec) + '\n');
