@@ -68,10 +68,11 @@ if 'tl' not in ALL: ALL['tl'] = torch.full((len(ALL['seed']),), -1, dtype=torch.
 g = torch.Generator().manual_seed(a.seed); perm = torch.randperm(len(ALL['seed']), generator=g)
 isval = (ALL['seed'][perm] % a.val_mod) == 0; vi, ti = perm[isval], perm[~isval]
 if a.tl >= 0: ti = ti[ALL['tl'][ti] == a.tl]
+tdi = ti[:a.train_diag]  # (train-diag) taken before --max-dec, so a --max-dec 16 --lr 0 baseline still reports its training-set fit
 if a.max_dec: ti = ti[:a.max_dec]
 sub = lambda idx: {k: (v[idx] if torch.is_tensor(v) else v) for k, v in ALL.items()}
 TR, VA = sub(ti), sub(vi)
-TD = sub(ti[:a.train_diag]) if a.train_diag else None
+TD = sub(tdi) if a.train_diag else None
 emit(event='data', files=len(files), train=len(ti), val=len(vi), load_s=round(time.time() - t0, 1), cands_mean=float(TR['m'].float().sum(1).mean()),
      tl_train=float((TR['tl'] == 1).float().mean()), tl_val=float((VA['tl'] == 1).float().mean()))
 dev = torch.device(a.device if torch.cuda.is_available() else 'cpu')
