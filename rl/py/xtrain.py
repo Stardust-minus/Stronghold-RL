@@ -141,6 +141,7 @@ class QNet(XNet):
 
 
 AUX_W = 0.0; EU_W = 0.0; NLL_W = 1.0
+ANCHOR = None; ANCHOR_W = 0.0; ANCHOR_T = 1.0  # P2 (off by default): KL(softmax(Q_anchor / T) || softmax(Q / T)) on the sampled candidates
 def q_epoch(net, D, idx, dev, opt=None, bs=48, M=12, tau=2.0):
     """Listwise loss over M sampled candidates per decision: CE(softmax(Q), softmax(utility / tau))."""
     net.train(opt is not None); tot = dict(loss=0.0, n=0, top1=0.0, ndec=0)
@@ -165,6 +166,13 @@ def q_epoch(net, D, idx, dev, opt=None, bs=48, M=12, tau=2.0):
             loss = (l * w)[use].mean() if use.any() else Q.sum() * 0
             if EU_W > 0:  # expected utility of a softmax(Q) pick (cost-sensitive: mass on a worse layout costs its loss)
                 pq = torch.softmax(Q, -1); loss = loss - EU_W * ((pq * u.masked_fill(~mk, 0)).sum(1) * w)[use].mean() / 10
+            if ANCHOR is not None and ANCHOR_W > 0 and opt is not None:  # P2: stay near the anchor scorer (e.g. xboss-v3) while fitting new labels
+                with torch.no_grad():
+                    Qa = ANCHOR.score(rep(b['fp']), rep(b['ids']), rep(b['ft']), rep(b['fe']), rep(b['fg']), rep(b['legal']), rep(b['pm']), tgt, cfs.reshape(B * M, XCF), cf0).reshape(B, M).masked_fill(~mk, -1e9)
+                    pa = torch.softmax(Qa / ANCHOR_T, -1); la = torch.log_softmax(Qa / ANCHOR_T, -1)
+                kl = (pa * (la - torch.log_softmax(Q / ANCHOR_T, -1))).sum(1)
+                loss = loss + ANCHOR_W * (kl * w)[use].mean() if use.any() else loss
+                tot['kl'] = tot.get('kl', 0.0) + float((kl[use].mean() if use.any() else kl.sum() * 0)) * B
             if AUX_W > 0:  # deltas vs the current layout (slot 0 of the sample), seed 0
                 ax = net._aux.reshape(B, M, 4); cs_ = torch.from_numpy(D.cs[bi][np.arange(B)[:, None], sel]).to(dev)
                 da = ax - ax[:, :1]; dt = cs_ - cs_[:, :1]; am = mk & mk[:, :1]
@@ -176,7 +184,7 @@ def q_epoch(net, D, idx, dev, opt=None, bs=48, M=12, tau=2.0):
             top = Q.argmax(1); ub = u.masked_fill(~mk, -1e9).max(1).values
             tot['top1'] += float(((u.gather(1, top[:, None]).squeeze(1) >= ub - 1e-6) & use).sum()); tot['ndec'] += int(use.sum())
             tot['loss'] += float(loss) * B; tot['n'] += B
-    return dict(loss=tot['loss'] / max(1, tot['n']), top1=tot['top1'] / max(1, tot['ndec']))
+    return dict(loss=tot['loss'] / max(1, tot['n']), top1=tot['top1'] / max(1, tot['ndec']), **({'kl': tot['kl'] / max(1, tot['n'])} if 'kl' in tot else {}))
 
 
 @torch.no_grad()
@@ -486,6 +494,7 @@ def main():
     ap.add_argument('--salted-only', action='store_true'); ap.add_argument('--salt-w', type=float, default=1.0)
     ap.add_argument('--save-last', action='store_true'); ap.add_argument('--rank-src', default=''); ap.add_argument('--init', default=''); ap.add_argument('--nll-w', type=float, default=1.0)
     ap.add_argument('--cf', type=int, default=0); ap.add_argument('--aux-w', type=float, default=0.0); ap.add_argument('--eu-w', type=float, default=0.0); ap.add_argument('--frac', type=float, default=1.0); ap.add_argument('--arch', default='ar'); ap.add_argument('--qattn', type=int, default=1); ap.add_argument('--qm', type=int, default=16)
+    ap.add_argument('--anchor', default=''); ap.add_argument('--anchor-w', type=float, default=0.0); ap.add_argument('--anchor-t', type=float, default=1.0)  # P2: KL anchor (default: the --init model)
     ap.add_argument('--nkey', default='d'); ap.add_argument('--boss-w', type=float, default=1.0); ap.add_argument('--attn', type=int, default=0)
     ap.add_argument('--rank-w', type=float, default=0.0); ap.add_argument('--rank-m', type=int, default=6); ap.add_argument('--tau', type=float, default=2.0)
     # X7 (default off): --data entries 'pattern@w' weight a source; --val-fold k = the k-th split of hash(seed) % val-mod;
@@ -569,6 +578,12 @@ def main():
             ck0 = torch.load(a.init, map_location=dev); c0 = ck0['cfg']
             net = QNet(c0['FP'], c0['FT'], c0['FE'], c0['FG'], c0['V'], d=c0['d'], de=c0['de'], attn=c0.get('attn', 0), heads=c0.get('heads', 4), qattn=c0.get('qattn', 1), cf=c0.get('cf', 0)).to(dev)
             net.load_state_dict(ck0['state']); print('init from', a.init, flush=True)
+        if a.anchor_w > 0:
+            global ANCHOR, ANCHOR_W, ANCHOR_T
+            ap_ = a.anchor or a.init; cka = torch.load(ap_, map_location=dev); ca = cka['cfg']
+            ANCHOR = QNet(ca['FP'], ca['FT'], ca['FE'], ca['FG'], ca['V'], d=ca['d'], de=ca['de'], attn=ca.get('attn', 0), heads=ca.get('heads', 4), qattn=ca.get('qattn', 1), cf=ca.get('cf', 0)).to(dev)
+            ANCHOR.load_state_dict(cka['state']); ANCHOR.eval(); ANCHOR.requires_grad_(False); ANCHOR_W = a.anchor_w; ANCHOR_T = a.anchor_t
+            print('anchor', ap_, 'w', ANCHOR_W, 'T', ANCHOR_T, flush=True)
         opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.wd)
         nb = math.ceil(len(tr) / 48)
         sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * nb + 1, pct_start=0.1)
@@ -580,7 +595,7 @@ def main():
             trm = q_epoch(net, D, tr[np.random.permutation(len(tr))], dev, O(), 48, a.qm, a.tau)
             vam = q_epoch(net, D, va, dev, None, 96, a.qm, a.tau)
             hist.append(dict(ep=ep, tr=trm, va=vam))
-            print(f"ep {ep} tr loss {trm['loss']:.4f} top1 {trm['top1']:.3f} | va loss {vam['loss']:.4f} top1 {vam['top1']:.3f} | {time.time() - t0:.0f}s", flush=True)
+            print(f"ep {ep} tr loss {trm['loss']:.4f} top1 {trm['top1']:.3f}{' kl %.4f' % trm['kl'] if 'kl' in trm else ''} | va loss {vam['loss']:.4f} top1 {vam['top1']:.3f} | {time.time() - t0:.0f}s", flush=True)
             if best is None or vam['loss'] < best:
                 best = vam['loss']; torch.save({'state': net.state_dict(), 'cfg': net.cfg, 'dims': dims, 'vh': vh}, a.out + '.pt')
         ck = torch.load(a.out + '.pt', map_location=dev); net.load_state_dict(ck['state'])
