@@ -34,6 +34,13 @@ import { XPlacer } from './xplace.mjs';
 import { xFeaturize as xFeaturizeP, xAssignOf as xAssignOfP, xCandFeatures as xCandFeaturesP } from './xfeat.mjs'; // (picker boss labels: the xplace Q on legacy K8)
 import { createLabelHook } from './xsearch.mjs';
 import { HumanProxies } from './proxies.mjs'; // (N8) co-op proxies teammate proxy pool (trackE-v2 cfabf0d3)
+/** (P2 pLabel mix) a uniform [0, 1) draw per (match seed, round, seat, salt): FNV-1a over the key, then a 32-bit avalanche. */
+function plMixU(seed, round, pid, salt) {
+  let h = 0x811c9dc5; const k = `${seed}|${round}|${pid}|${salt}`;
+  for (let i = 0; i < k.length; i++) { h ^= k.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
 // (N5) the route bots' national-route bot (legacy buy loop + NAT_POLICY), the plan-known teacher of natPlan.teacher 'nat'
 import { natSetup, NAT_PROCURE_ONLY, NATIONS as M_NATIONS, PAIRS as M_PAIRS, natEconProcureOnly } from './trackm/routebots.mjs';
 
@@ -329,7 +336,10 @@ export class SPEnv {
     // normal-round labels (picker, off; training data only): pLabel { dir, K, tmpl, from, to, apply 'label'|'none', seed 'fixed'|'match' }: at every
     // normal round of an RL seat the K legacy candidates (+ tmpl stacking-aware) are rehearsed once each; one JSON line per decision in
     // <dir>/lab-<pid>.jsonl (version 3 + ext.board obs, per-candidate ext.board slices, assignments, scores); the D-rule best applied unless 'none'
-    this.plabel = o.pLabel ? { K: 8, tmpl: 0, from: 1, to: 13, apply: 'label', seed: 'fixed', ...o.pLabel, enc: null } : null;
+    // (P2 11-16, off) apply 'mix' + beta b (default 0.5): per-decision DAgger mixture: at a decision drawn with probability b (a hash of match
+    // seed, round, seat and mixSalt, so every replay draws the same) the teacher's D-rule best is applied and normalPicker is skipped; at the
+    // others nothing is applied and normalPicker (the student) picks as in deploy. Every decision is labelled (record field tl 1 = teacher acted).
+    this.plabel = o.pLabel ? { K: 8, tmpl: 0, from: 1, to: 13, apply: 'label', seed: 'fixed', beta: 0.5, mixSalt: 0, ...o.pLabel, enc: null } : null;
     // boss-round labels (picker, off; training only): pBossLabel { dir, K, seeds (1|2) }: at the boss / hidden-core round of an RL seat, BEFORE any boss
     // picker or the xplace ensemble acts, legacy's K candidates are each rehearsed with per-match boss seeds (mean of `seeds`); one line per decision in
     // <dir>/boss-<pid>.jsonl in posvalue pickrec's format (kind 'boss': v3 obs sparse, c of the boss picker's trunk, pickerRow rows, scores)
@@ -1251,9 +1261,13 @@ export class SPEnv {
     if (!P.pool && P.tmpl > 0) { const ex = positionalCandidatesForTraining(m, ps, C, { N: P.tmpl });
       C = { chosen: C.chosen, cands: [...C.cands, ...ex], variants: [...C.variants, ...ex.map((q) => [q._tpl === 'egir' ? 101 : q._tpl === 'kjerag' ? 102 : 100])], feats: [...C.feats, ...ex.map((q) => layoutFeatures(m, ps, C.chosen, q, C.cands[0]))], nLegacy: C.cands.length }; }
     if (C.cands.length < 2) return;
+    const tl = P.apply === 'label' ? 1 : P.apply === 'mix' ? +(plMixU(slot.seed, m.round, ps.playerId, P.mixSalt) < P.beta) : 0; // (mix) teacher acts here
     let sc = rehearseCandidatesForTraining(m, ps, C.chosen, C.cands, { seed: P.seed || 'fixed' }) || []; S.decisions++;
+    let ss = null; // (P2 11-16) per-seed [leaks, layers (sum), kills] of every candidate when seeds >= 2: split-half label reliability
     if ((P.seeds || 1) >= 2) { // picker pool labels: the mean over two per-match seeds ('match', 'match2')
       const s2 = rehearseCandidatesForTraining(m, ps, C.chosen, C.cands, { seed: 'match2' }) || [];
+      const q3 = (x) => (x ? [x.leaks, +Object.values(x.lg || {}).reduce((a, b) => a + b, 0).toFixed(3), x.kills] : null);
+      ss = sc.map((a, j) => [q3(a), q3(s2[j])]);
       sc = sc.map((a, j) => { const b = s2[j]; if (!a || !b) return a || b || null; const lg = {}; for (const k of new Set([...Object.keys(a.lg || {}), ...Object.keys(b.lg || {})])) lg[k] = ((a.lg?.[k] || 0) + (b.lg?.[k] || 0)) / 2;
         return { leaks: (a.leaks + b.leaks) / 2, boss: (a.boss + b.boss) / 2, kills: (a.kills + b.kills) / 2, lg }; });
     }
@@ -1288,10 +1302,11 @@ export class SPEnv {
       });
       const bonds = Object.entries(ps.bonds || {}).filter(([, b]) => b?.active).map(([id, b]) => [id, b.tier || 0, b.layers || 0]);
       appendFileSyncP(`${P.dir}/lab-${process.pid}.jsonl`, JSON.stringify({ kind: 'normal', fmt: 'p4', cfg: slot.cfg.name, seed: slot.seed, round: m.round, pid: ps.playerId,
-        lp: ps.lp, seedMode: P.seed || 'fixed', seeds: P.seeds || 1, src: C.src || null, ...(srch ? { search: srch } : {}), D: E.dim, obs: sparse(ob), board: { off: boff, len: blen }, nLegacy: C.nLegacy || C.cands.length, cands, bonds, scores: sc, best }) + '\n');
+        lp: ps.lp, seedMode: P.seed || 'fixed', seeds: P.seeds || 1, src: C.src || null, ...(srch ? { search: srch } : {}), ...(P.apply === 'mix' ? { tl } : {}), ...(ss ? { ss } : {}), D: E.dim, obs: sparse(ob), board: { off: boff, len: blen }, nLegacy: C.nLegacy || C.cands.length, cands, bonds, scores: sc, best }) + '\n');
       S.labels++;
     }
-    if (best > 0 && P.apply === 'label') { applyPlanForPicker(m, ps, C.chosen, C.cands[best]); S.changed++; }
+    if (best > 0 && (P.apply === 'label' || (P.apply === 'mix' && tl))) { applyPlanForPicker(m, ps, C.chosen, C.cands[best]); S.changed++; }
+    if (P.apply === 'mix' && tl) { (slot.plTeach ||= new Set()).add(`${m.round}:${ps.playerId}`); S.teach = (S.teach || 0) + 1; } // normalPicker skips this decision
     S.ms += performance.now() - t0;
   }
 
@@ -1299,6 +1314,7 @@ export class SPEnv {
   _normalPick(m, ps, slot) {
     const P = this.npicker;
     if (!m.wave || m.round < P.from || m.round > P.to) return;
+    if (slot.plTeach?.has(`${m.round}:${ps.playerId}`)) { const S0 = (slot.npick ||= { decisions: 0, nonDefault: 0, cands: 0, single: 0, sims: 0, ms: 0 }); S0.teacher = (S0.teacher || 0) + 1; return; } // (pLabel mix) the teacher placed
     const S = (slot.npick ||= { decisions: 0, nonDefault: 0, cands: 0, single: 0, sims: 0, ms: 0 }), t0 = performance.now();
     const nb = m.newBattle; let sims = 0;
     m.newBattle = function (...a) { sims++; return nb.apply(this, a); }; // deploy rule: no battle may be built at a pick
@@ -1307,9 +1323,11 @@ export class SPEnv {
       if (!C || C.cands.length < 2) { S.single++; return; }
       const s = this._seat(slot, ps), E = (P.enc ||= new Encoder(m.gd, { vocabGd: this.vocabGd, version: 3, ext: { board: true } })), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
       E.encode(m, ps, { kind: 'prep', actions: 0, freezes: 0, lp0: s.lp0, humans: slot.humans, rules: this.rules, cache: {} }, ob, mk);
-      const out = C.cands.map((plan) => {
+      let ref = null; const joint = !!P.spatial.m.joint; // (P2 11-16) joint head: every candidate next to the current layout (candidate 0)
+      const out = C.cands.map((plan, j) => {
         const pl = new Map(); for (const p of C.chosen) { const k = plan.get(p.uid); if (k) pl.set(p.uid, [k, plan.dirs?.get(p.uid) ?? 'RIGHT']); }
-        const bs = E.boardSlice(m, ps, pl), o2 = Float32Array.from(ob); o2.set(bs.v, bs.off); const r = P.spatial.forward(o2, null).logits; return [r[0], r[1], r[2], r[3]];
+        const bs = E.boardSlice(m, ps, pl), o2 = Float32Array.from(ob); o2.set(bs.v, bs.off); const r = P.spatial.forward(o2, null, ref).logits;
+        if (joint && j === 0) ref = P.spatial.lastPool; return [r[0], r[1], r[2], r[3]];
       });
       let idx = 0;
       if (P.mode === 'score') { for (let j = 1; j < out.length; j++) if (out[j][0] > out[idx][0]) idx = j; }

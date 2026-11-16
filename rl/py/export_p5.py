@@ -22,6 +22,6 @@ mem = {str(k): [int(x) for x in v] for k, v in member.items()}
 manifest = {'format': 'sp-policy5/1', 'kind': 'p5-picker', 'dataId': spec['dataId'], 'D': spec['dim'], 'A': 4, 'emb': EMB, 'scalars': SCALARS, 'cfg': cfg,
             'tok': tw.tok, 'merge': tw.merge, 'gmerge': tw.gmerge, 'pieceField': {k: v for k, v in PIECE_FIELD.items() if k in tw.tok},
             'NB': tw.NB, 'pieceVocab': int(tw.member.shape[0]), 'member': mem, 'layout': lay, 'band': None, 'pointer': [],
-            'memberBias': tw.beta is not None, 'tensors': tensors, 'trainArgs': args, 'val': ck.get('val')}
+            'memberBias': tw.beta is not None, 'tensors': tensors, 'trainArgs': args, 'val': ck.get('val'), **({'joint': True} if args.get('joint') else {})}
 open(a.out + '.bin', 'wb').write(b''.join(chunks)); json.dump(manifest, open(a.out + '.json', 'w'))
 print('exported', len(tensors), 'tensors', off, 'floats')

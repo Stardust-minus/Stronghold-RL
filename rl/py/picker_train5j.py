@@ -19,6 +19,17 @@ ap.add_argument('--tau', type=float, default=0.3); ap.add_argument('--default-bo
 ap.add_argument('--layer-w', type=float, default=1.0); ap.add_argument('--leak-w', type=float, default=2.0); ap.add_argument('--kill-w', type=float, default=0.05)
 ap.add_argument('--init', default=None); ap.add_argument('--eval-bs', type=int, default=128)  # (P2 11-13: picker_train5j = 5i + --eval-bs; K 36 OOMs at 128 under 2.8 GB)
 ap.add_argument('--cache-dir', default='cache'); ap.add_argument('--seed', type=int, default=1); ap.add_argument('--device', default='cuda'); ap.add_argument('--cpu-threads', type=int, default=8)
+# (P2 11-16, all off by default) --select u: keep the epoch with the best held-out deploy utility (regression pick at --sel-margin:
+# -2 dLeaks + dLayers / 5 + 0.05 dKills of the picked candidate, label deltas) instead of R² leaks + layers; --init-partial: warm start
+# every tensor whose name and shape match (bigger heads / towers from c9); --joint: the head sees [e_j, e_j - e_0] (each candidate scored
+# jointly with the current layout; JS: manifest joint, SPPolicy5.forward(obs, mask, ref)); --rank-w W [--rank-tau T]: listwise CE of
+# the predicted deploy utility over the candidates to softmax(label deploy utility / T) (ranking on the teacher's per-candidate values);
+# --train-diag N: every epoch also evaluates N training decisions (train vs held-out fit); --tl 0|1: train only on student (0) or
+# teacher-in-loop (1) decisions of pLabel mix records; --max-epochs-time S: stop after S seconds of training.
+ap.add_argument('--select', default='r2', choices=['r2', 'u']); ap.add_argument('--sel-margin', type=float, default=0.5)
+ap.add_argument('--init-partial', action='store_true'); ap.add_argument('--joint', action='store_true')
+ap.add_argument('--rank-w', type=float, default=0.0); ap.add_argument('--rank-tau', type=float, default=0.25)
+ap.add_argument('--train-diag', type=int, default=0); ap.add_argument('--tl', type=int, default=-1); ap.add_argument('--max-train-s', type=float, default=0)
 a = ap.parse_args(); torch.manual_seed(a.seed); np.random.seed(a.seed); torch.set_num_threads(a.cpu_threads)
 spec = json.load(open(a.spec)); member = json.load(open(a.member))['pieceBonds']; D = spec['dim']
 def emit(**k): print(json.dumps(k), flush=True)
@@ -51,24 +62,34 @@ else:
             except Exception: continue
             if d.get('fmt') != 'p4' or not d['scores'] or not d['scores'][0]: continue
             recs.append(d)
-    ALL = pack(recs); ALL['seed'] = torch.tensor([d['seed'] for d in recs]); del recs
+    ALL = pack(recs); ALL['seed'] = torch.tensor([d['seed'] for d in recs]); ALL['tl'] = torch.tensor([int(d.get('tl', -1)) for d in recs]); del recs
     if cpath: os.makedirs(a.cache_dir, exist_ok=True); torch.save(ALL, cpath + '.tmp'); os.replace(cpath + '.tmp', cpath)
+if 'tl' not in ALL: ALL['tl'] = torch.full((len(ALL['seed']),), -1, dtype=torch.long)
 g = torch.Generator().manual_seed(a.seed); perm = torch.randperm(len(ALL['seed']), generator=g)
 isval = (ALL['seed'][perm] % a.val_mod) == 0; vi, ti = perm[isval], perm[~isval]
+if a.tl >= 0: ti = ti[ALL['tl'][ti] == a.tl]
 if a.max_dec: ti = ti[:a.max_dec]
 sub = lambda idx: {k: (v[idx] if torch.is_tensor(v) else v) for k, v in ALL.items()}
 TR, VA = sub(ti), sub(vi)
-emit(event='data', files=len(files), train=len(ti), val=len(vi), load_s=round(time.time() - t0, 1), cands_mean=float(TR['m'].float().sum(1).mean()))
+TD = sub(ti[:a.train_diag]) if a.train_diag else None
+emit(event='data', files=len(files), train=len(ti), val=len(vi), load_s=round(time.time() - t0, 1), cands_mean=float(TR['m'].float().sum(1).mean()),
+     tl_train=float((TR['tl'] == 1).float().mean()), tl_val=float((VA['tl'] == 1).float().mean()))
 dev = torch.device(a.device if torch.cuda.is_available() else 'cpu')
 class Net(nn.Module):
     def __init__(s):
         super().__init__(); s.tower = Tower(spec, member, a.d, a.layers, a.heads, 2, True, True)
-        s.head = nn.Sequential(nn.Linear(3 * a.d, a.hidden), nn.ReLU(), nn.Linear(a.hidden, a.hidden), nn.ReLU(), nn.Linear(a.hidden, 4))
+        s.head = nn.Sequential(nn.Linear((6 if a.joint else 3) * a.d, a.hidden), nn.ReLU(), nn.Linear(a.hidden, a.hidden), nn.ReLU(), nn.Linear(a.hidden, 4))
     def forward(s, base, sl, off, L):  # base (B, D), sl (B, K, L) -> (B, K, 4)
         B, Kk, _ = sl.shape; obs = base.unsqueeze(1).expand(B, Kk, D).clone(); obs[:, :, off:off + L] = sl
-        x, kp, _ = s.tower(obs.reshape(B * Kk, D)); return s.head(pool(x, kp)).view(B, Kk, 4)
+        x, kp, _ = s.tower(obs.reshape(B * Kk, D)); e = pool(x, kp).view(B, Kk, -1)
+        if a.joint: e = torch.cat([e, e - e[:, :1]], -1)  # each candidate next to the current layout (candidate 0)
+        return s.head(e)
 net = Net()
-if a.init: net.load_state_dict(torch.load(a.init, map_location='cpu')['state']); emit(event='init', path=a.init)
+if a.init and a.init_partial:
+    src = torch.load(a.init, map_location='cpu')['state']; dst = net.state_dict()
+    ok = {k: v for k, v in src.items() if k in dst and dst[k].shape == v.shape}; dst.update(ok); net.load_state_dict(dst)
+    emit(event='init', path=a.init, partial=True, loaded=len(ok), of=len(dst))
+elif a.init: net.load_state_dict(torch.load(a.init, map_location='cpu')['state']); emit(event='init', path=a.init)
 net = net.to(dev); opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.wd)
 emit(event='model', params=sum(p.numel() for p in net.parameters()))
 def deltas(X): return torch.stack([X['le'] - X['le'][:, :1], X['ly'] - X['ly'][:, :1], X['ki'] - X['ki'][:, :1]], -1)  # (N, K, 3)
@@ -76,7 +97,8 @@ def util(X):
     dl = X['ly'] - X['ly'][:, :1]; scale = dl.masked_fill(~X['m'], 0).abs().amax(1, keepdim=True).clamp_min(1.0)
     u = a.layer_w * dl / scale - a.leak_w * (X['le'] - X['le'][:, :1]).clamp_min(0) + a.kill_w * X['ki'] / X['ki'].amax(1, keepdim=True).clamp_min(1.0)
     u[:, 0] += a.default_bonus; return u.masked_fill(~X['m'], -1e9)
-TR['u'], VA['u'] = util(TR), util(VA); TR['d'], VA['d'] = deltas(TR), deltas(VA)
+def udep(dd): return -2 * dd[..., 0] + dd[..., 1] / 5 + 0.05 * dd[..., 2]  # the deploy (reg) utility of Δ (leaks, layers, kills)
+for X in [TR, VA] + ([TD] if TD is not None else []): X['u'] = util(X); X['d'] = deltas(X)
 _sel = TR['m'].clone(); _sel[:, 0] = False
 dsd = torch.tensor([float(TR['d'][..., i][_sel].std()) + 1e-6 for i in range(3)])  # Δ scales of the regression heads
 emit(event='dscale', leaks=float(dsd[0]), layers=float(dsd[1]), kills=float(dsd[2]))
@@ -95,8 +117,18 @@ def evaluate(X):
     # regression pick: argmax of −2 Δleaks + Δlayers / 5 + 0.05 Δkills (predicted), switch only above a margin
     ur = (-2 * pd[..., 0] + pd[..., 1] / 5 + 0.05 * pd[..., 2]).masked_fill(~sel, -1e9); rb = ur.argmax(1); rv = ur[i, rb]
     regp = {f'm{mg}': {**g(torch.where(rv > mg, rb, torch.zeros_like(rb))), 'switch': float((rv > mg).float().mean())} for mg in (0.0, 0.5, 1.0)}
+    for k in regp: regp[k]['u'] = -2 * regp[k]['dLeaks'] + regp[k]['dLayers'] / 5 + 0.05 * regp[k]['dKills']
+    # diagnostics: the deploy-utility oracle (the best candidate by label deploy utility, incl. the default) and its rank under the scorer
+    ut = udep(dd).masked_fill(~m, -1e9); ut[:, 0] = 0.0; ob = ut.argmax(1); upr = ur.clone(); upr[:, 0] = 0.0
+    nc = m.sum(1).float(); rk = (upr > upr[i, ob].unsqueeze(1)).masked_fill(~m, False).sum(1).float()  # 0 = the scorer ranks the oracle first
+    srt = upr.argsort(1, descending=True)
+    diag = {'uOracle': float(ut[i, ob].mean()), 'oracleDefault': float((ob == 0).float().mean()), 'oracleTop1': float((rk == 0).float().mean()),
+            'oracleTop3': float((rk < 3).float().mean()), 'oracleRankPct': float((rk / (nc - 1).clamp_min(1)).mean()),
+            'uTop1': float(ut[i, srt[:, 0]].mean()), 'uTop3best': float(torch.gather(ut, 1, srt[:, :3]).max(1).values.mean()),
+            'corrU': float(torch.corrcoef(torch.stack([upr[sel], ut[sel]]))[0, 1])}
     rnd = {'dLeaks': float(dd[..., 0][sel].mean()), 'dLayers': float(dd[..., 1][sel].mean()), 'dKills': float(dd[..., 2][sel].mean())}  # a random non-default candidate
-    return {'n': len(m), 'randomNonDefault': rnd, 'r2': {'leaks': r2[0], 'layers': r2[1], 'kills': r2[2]}, 'pick': {**g(pick), 'nonDefault': float((pick != 0).float().mean())}, 'label': g(lab), 'regPick': regp}
+    lb = g(lab); lb['u'] = -2 * lb['dLeaks'] + lb['dLayers'] / 5 + 0.05 * lb['dKills']
+    return {'n': len(m), 'randomNonDefault': rnd, 'r2': {'leaks': r2[0], 'layers': r2[1], 'kills': r2[2]}, 'pick': {**g(pick), 'nonDefault': float((pick != 0).float().mean())}, 'label': lb, 'regPick': regp, 'diag': diag}
 best, best_state = -1e9, None
 for ep in range(a.epochs):
     perm = torch.randperm(len(TR['m'])); t1 = time.time(); tl = 0
@@ -106,9 +138,17 @@ for ep in range(a.epochs):
         ce = -(F.softmax(u / a.tau, -1) * F.log_softmax(lg_, -1)).sum(-1).mean()
         pd = P[..., 1:] - P[:, :1, 1:]; sel = m.clone(); sel[:, 0] = False
         aux = (((pd - dd) / dsd.to(dev)) ** 2)[sel].mean() if sel.any() else torch.zeros((), device=dev)
-        loss = ce + a.aux_w * aux; opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step(); tl += loss.item()
-    ev = evaluate(VA); score = ev['r2']['leaks'] + ev['r2']['layers']
-    emit(event='epoch', ep=ep, loss=round(tl / max(1, len(perm) // a.bs), 4), s=round(time.time() - t1, 1), val=ev)
+        loss = ce + a.aux_w * aux
+        if a.rank_w > 0:  # listwise: the predicted deploy utility (default = 0) vs the label's, over the present candidates
+            up = udep(pd); up = torch.cat([torch.zeros_like(up[:, :1]), up[:, 1:]], 1).masked_fill(~m, -1e9)
+            ul = udep(dd); ul = torch.cat([torch.zeros_like(ul[:, :1]), ul[:, 1:]], 1).masked_fill(~m, -1e9)
+            loss = loss + a.rank_w * -(F.softmax(ul / a.rank_tau, -1) * F.log_softmax(up / a.rank_tau, -1)).sum(-1).mean()
+        opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step(); tl += loss.item()
+        if a.max_train_s and time.time() - t0 > a.max_train_s: break
+    ev = evaluate(VA); score = ev['r2']['leaks'] + ev['r2']['layers'] if a.select == 'r2' else ev['regPick'][f'm{a.sel_margin}']['u']
+    emit(event='epoch', ep=ep, loss=round(tl / max(1, len(perm) // a.bs), 4), s=round(time.time() - t1, 1), sel=round(float(score), 4), val=ev,
+         **({'train': evaluate(TD)} if TD is not None else {}))
     if score > best: best, best_state = score, {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+    if a.max_train_s and time.time() - t0 > a.max_train_s: emit(event='timecap', ep=ep); break
 net.load_state_dict(best_state); ev = evaluate(VA)
 torch.save({'state': best_state, 'args': vars(a), 'spec': a.spec, 'val': ev}, a.out); emit(event='final', val=ev, out=a.out)

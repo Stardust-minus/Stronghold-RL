@@ -40,7 +40,9 @@ export function createTeachHook(env, o = {}) {
   // X10 o.win { solo: [a, b], coop4h1: [a, b], other }: the teachers' objective and every reported utility become the picker's win utility,
   // 100 x mean over seeds of sigmoid(a + b x share) minus the same for the current layout; share = rehearsal leader damage / the FA pool
   // max HP (+ `other`, the teammates' expected share in co-op; labels are re-scored later with their real damage); round 14 only.
-  const WIN = o.win || null;
+  // (P2 11-16, off) winAll 1: with win set, the other boss rounds (二期: round 15, the hidden core, played only in won matches) are
+  // labelled too, with the boss utility (no win meta; xtrain --wutil-keep-other keeps them)
+  const WIN0 = o.win || null, WALL = !!Number(o.winAll || 0);
   if (existsSync(OUT + '.jsonl') && statSync(OUT + '.jsonl').size > 0 && !o.overwrite) throw new Error(`${OUT}.jsonl exists (overwrite)`);
   writeFileSync(OUT + '.jsonl', ''); const binFd = openSync(OUT + '.bin', 'w'); let binOff = 0;
   const S = { decisions: 0, sims: 0, ms: 0, skipped: 0, errors: 0 };
@@ -56,7 +58,8 @@ export function createTeachHook(env, o = {}) {
     const key = `${slot.seed}:${ps.playerId}`;
     const boss = !m.wave;
     if (ROUNDS !== 'all' && (ROUNDS === 'boss') !== boss) { pool.observe(m, ps, key); return; }
-    if (WIN && m.round !== m.gd.bossRound) { pool.observe(m, ps, key); return; } // X10: round 14 (the FA) only
+    if (WIN0 && m.round !== m.gd.bossRound && !WALL) { pool.observe(m, ps, key); return; } // X10: round 14 (the FA) only
+    const WIN = WIN0 && m.round === m.gd.bossRound ? WIN0 : null; // (P2 winAll) other boss rounds: the boss utility, no win meta
     const t0 = performance.now();
     const P = xPlaceProblemForTraining(m, ps); if (!P || !P.fight) { S.skipped++; pool.observe(m, ps, key); return; }
     const seat = E._seat(slot, ps), X0 = xFeaturize(m, ps, P, { lp0: seat?.lp0 });

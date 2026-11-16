@@ -500,6 +500,7 @@ def main():
     # X7 (default off): --data entries 'pattern@w' weight a source; --val-fold k = the k-th split of hash(seed) % val-mod;
     # --val-src s: only records whose file path contains s can be held out (others always train); --mseed 1: paired multi-seed utilities
     ap.add_argument('--wutil', default=''); ap.add_argument('--winfit', default='')  # X10: the win utility (see WFA)
+    ap.add_argument('--wutil-keep-other', action='store_true')  # (P2 11-16) with --wutil keep non-14 boss records (boss utility; xteach winAll)
     ap.add_argument('--val-fold', type=int, default=0); ap.add_argument('--val-src', default=''); ap.add_argument('--mseed', type=int, default=0)
     a = ap.parse_args()
     torch.manual_seed(a.seed); random.seed(a.seed); np.random.seed(a.seed)
@@ -518,7 +519,7 @@ def main():
     if a.salted_only: recs = [r for r in recs if r.get('salt')]
     if a.wutil:  # X10: boss records only where the win utility applies (round 14, FA known); normal-round records unchanged
         global WFA, WFIT; WFA = json.load(open(a.wutil)); WFIT = json.load(open(a.winfit)); n0 = len(recs)
-        recs = [r for r in recs if not r['boss'] or wctx(r) is not None]
+        recs = [r for r in recs if not r['boss'] or wctx(r) is not None or (a.wutil_keep_other and r.get('round') != 14)]  # (P2) other boss rounds: boss utility
         print(f'win utility: kept {len(recs)} of {n0} records (boss: round 14 with a known FA)', flush=True)
         global WCTX; npk = 0
         for r in recs:  # the label (pick) of a boss record: the best candidate by the win utility over its scored seeds

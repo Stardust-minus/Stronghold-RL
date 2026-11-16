@@ -115,7 +115,9 @@ export class SPPolicy5 {
     SPPolicy5.dense(l2, h0, 0, out, 0, 0);
   }
 
-  forward(obs, mask) {
+  // (P2 11-16) a joint picker head (manifest joint): the head sees [pool, pool - ref], ref = the current layout's pool (lastPool of
+  // its own forward; null = the current layout itself, difference 0)
+  forward(obs, mask, ref = null) {
     const d = this.d, m = this.m, H = this.H, dh = this.dh;
     // ---- tokens (present only): global first
     const toks = [], meta = [];
@@ -199,8 +201,11 @@ export class SPPolicy5 {
       for (let i = 1; i < T; i++) { const x = toks[i]; for (let k = 0; k < d; k++) { cat[d + k] += x[k]; if (x[k] > cat[2 * d + k]) cat[2 * d + k] = x[k]; } }
       for (let k = 0; k < d; k++) cat[d + k] /= T - 1;
     }
+    this.lastPool = cat;
+    let hin = cat;
+    if (m.joint) { hin = new Float32Array(6 * d); hin.set(cat, 0); if (ref) for (let k = 0; k < 3 * d; k++) hin[3 * d + k] = cat[k] - ref[k]; }
     const t0 = new Float32Array(this.t0.out), c = new Float32Array(this.t2.out);
-    SPPolicy5.dense(this.t0, cat, 0, t0, 0, 1); SPPolicy5.dense(this.t2, t0, 0, c, 0, 1);
+    SPPolicy5.dense(this.t0, hin, 0, t0, 0, 1); SPPolicy5.dense(this.t2, t0, 0, c, 0, 1);
     // ---- heads
     const logits = this.logits; logits.fill(-1e9);
     for (let q = 0; q < this.sc.out; q++) if (!mask || mask[q]) { let s = this.sc.b[q]; for (let i = 0; i < this.sc.inn; i++) s += this.sc.w[q * this.sc.inn + i] * c[i]; logits[q] = s; }
