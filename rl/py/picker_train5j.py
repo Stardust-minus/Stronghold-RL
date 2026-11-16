@@ -21,13 +21,13 @@ ap.add_argument('--init', default=None); ap.add_argument('--eval-bs', type=int, 
 ap.add_argument('--cache-dir', default='cache'); ap.add_argument('--seed', type=int, default=1); ap.add_argument('--device', default='cuda'); ap.add_argument('--cpu-threads', type=int, default=8)
 # (P2 11-16, all off by default) --select u: keep the epoch with the best held-out deploy utility (regression pick at --sel-margin:
 # -2 dLeaks + dLayers / 5 + 0.05 dKills of the picked candidate, label deltas) instead of R² leaks + layers; --init-partial: warm start
-# every tensor whose name and shape match (bigger heads / towers from c9); --joint: the head sees [e_j, e_j - e_0] (each candidate scored
-# jointly with the current layout; JS: manifest joint, SPPolicy5.forward(obs, mask, ref)); --rank-w W [--rank-tau T]: listwise CE of
+# every tensor whose name and shape match (bigger heads / towers from c9); --joint [1]: the head sees [e_j, e_j - e_0] (each candidate scored
+# jointly with the current layout; JS: manifest joint, SPPolicy5.forward(obs, mask, ref)); --joint 2: [e_j, pool(tokens_j - tokens_0)]; --rank-w W [--rank-tau T]: listwise CE of
 # the predicted deploy utility over the candidates to softmax(label deploy utility / T) (ranking on the teacher's per-candidate values);
 # --train-diag N: every epoch also evaluates N training decisions (train vs held-out fit); --tl 0|1: train only on student (0) or
 # teacher-in-loop (1) decisions of pLabel mix records; --max-epochs-time S: stop after S seconds of training.
 ap.add_argument('--select', default='r2', choices=['r2', 'u']); ap.add_argument('--sel-margin', type=float, default=0.5)
-ap.add_argument('--init-partial', action='store_true'); ap.add_argument('--joint', action='store_true')
+ap.add_argument('--init-partial', action='store_true'); ap.add_argument('--joint', type=int, nargs='?', const=1, default=0)  # 1: pooled diff, 2: token diff
 ap.add_argument('--rank-w', type=float, default=0.0); ap.add_argument('--rank-tau', type=float, default=0.25)
 ap.add_argument('--train-diag', type=int, default=0); ap.add_argument('--tl', type=int, default=-1); ap.add_argument('--max-train-s', type=float, default=0)
 a = ap.parse_args(); torch.manual_seed(a.seed); np.random.seed(a.seed); torch.set_num_threads(a.cpu_threads)
@@ -82,7 +82,10 @@ class Net(nn.Module):
     def forward(s, base, sl, off, L):  # base (B, D), sl (B, K, L) -> (B, K, 4)
         B, Kk, _ = sl.shape; obs = base.unsqueeze(1).expand(B, Kk, D).clone(); obs[:, :, off:off + L] = sl
         x, kp, _ = s.tower(obs.reshape(B * Kk, D)); e = pool(x, kp).view(B, Kk, -1)
-        if a.joint: e = torch.cat([e, e - e[:, :1]], -1)  # each candidate next to the current layout (candidate 0)
+        if a.joint == 2:  # token-level difference to the current layout (same token order in every candidate), pooled like the tokens
+            T_ = x.shape[1]; xv = x.view(B, Kk, T_, -1); kv = kp.view(B, Kk, T_)
+            e = torch.cat([e, pool((xv - xv[:, :1]).reshape(B * Kk, T_, -1), (kv & kv[:, :1]).reshape(B * Kk, T_)).view(B, Kk, -1)], -1)
+        elif a.joint: e = torch.cat([e, e - e[:, :1]], -1)  # each candidate next to the current layout (candidate 0)
         return s.head(e)
 net = Net()
 if a.init and a.init_partial:

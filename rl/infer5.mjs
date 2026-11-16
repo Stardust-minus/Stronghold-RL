@@ -115,8 +115,8 @@ export class SPPolicy5 {
     SPPolicy5.dense(l2, h0, 0, out, 0, 0);
   }
 
-  // (P2 11-16) a joint picker head (manifest joint): the head sees [pool, pool - ref], ref = the current layout's pool (lastPool of
-  // its own forward; null = the current layout itself, difference 0)
+  // (P2 11-16) a joint picker head (manifest joint 1 | 2): ref = lastRef of the current layout's own forward ({ pool, toks }; null = the
+  // current layout itself, difference 0); joint 1: the head sees [pool, pool - ref.pool]; joint 2: [pool, pool of (tokens - ref.toks)]
   forward(obs, mask, ref = null) {
     const d = this.d, m = this.m, H = this.H, dh = this.dh;
     // ---- tokens (present only): global first
@@ -201,9 +201,19 @@ export class SPPolicy5 {
       for (let i = 1; i < T; i++) { const x = toks[i]; for (let k = 0; k < d; k++) { cat[d + k] += x[k]; if (x[k] > cat[2 * d + k]) cat[2 * d + k] = x[k]; } }
       for (let k = 0; k < d; k++) cat[d + k] /= T - 1;
     }
-    this.lastPool = cat;
+    this.lastRef = { pool: cat, toks };
     let hin = cat;
-    if (m.joint) { hin = new Float32Array(6 * d); hin.set(cat, 0); if (ref) for (let k = 0; k < 3 * d; k++) hin[3 * d + k] = cat[k] - ref[k]; }
+    if (m.joint === 2) {
+      hin = new Float32Array(6 * d); hin.set(cat, 0);
+      if (ref && ref.toks.length === T) {
+        const r = ref.toks; for (let k = 0; k < d; k++) hin[3 * d + k] = toks[0][k] - r[0][k];
+        if (T > 1) {
+          for (let k = 0; k < d; k++) { hin[4 * d + k] = 0; hin[5 * d + k] = -Infinity; }
+          for (let i = 1; i < T; i++) { const x = toks[i], y = r[i]; for (let k = 0; k < d; k++) { const v = x[k] - y[k]; hin[4 * d + k] += v; if (v > hin[5 * d + k]) hin[5 * d + k] = v; } }
+          for (let k = 0; k < d; k++) hin[4 * d + k] /= T - 1;
+        }
+      }
+    } else if (m.joint) { hin = new Float32Array(6 * d); hin.set(cat, 0); if (ref) for (let k = 0; k < 3 * d; k++) hin[3 * d + k] = cat[k] - ref.pool[k]; }
     const t0 = new Float32Array(this.t0.out), c = new Float32Array(this.t2.out);
     SPPolicy5.dense(this.t0, hin, 0, t0, 0, 1); SPPolicy5.dense(this.t2, t0, 0, c, 0, 1);
     // ---- heads

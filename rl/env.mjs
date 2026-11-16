@@ -1327,7 +1327,7 @@ export class SPEnv {
       const out = C.cands.map((plan, j) => {
         const pl = new Map(); for (const p of C.chosen) { const k = plan.get(p.uid); if (k) pl.set(p.uid, [k, plan.dirs?.get(p.uid) ?? 'RIGHT']); }
         const bs = E.boardSlice(m, ps, pl), o2 = Float32Array.from(ob); o2.set(bs.v, bs.off); const r = P.spatial.forward(o2, null, ref).logits;
-        if (joint && j === 0) ref = P.spatial.lastPool; return [r[0], r[1], r[2], r[3]];
+        if (joint && j === 0) ref = P.spatial.lastRef; return [r[0], r[1], r[2], r[3]];
       });
       let idx = 0;
       if (P.mode === 'score') { for (let j = 1; j < out.length; j++) if (out[j][0] > out[idx][0]) idx = j; }
