@@ -1264,12 +1264,14 @@ export class SPEnv {
     const tl = P.apply === 'label' ? 1 : P.apply === 'mix' ? +(plMixU(slot.seed, m.round, ps.playerId, P.mixSalt) < P.beta) : 0; // (mix) teacher acts here
     let sc = rehearseCandidatesForTraining(m, ps, C.chosen, C.cands, { seed: P.seed || 'fixed' }) || []; S.decisions++;
     let ss = null; // (P2 11-16) per-seed [leaks, layers (sum), kills] of every candidate when seeds >= 2: split-half label reliability
-    if ((P.seeds || 1) >= 2) { // picker pool labels: the mean over two per-match seeds ('match', 'match2')
-      const s2 = rehearseCandidatesForTraining(m, ps, C.chosen, C.cands, { seed: 'match2' }) || [];
+    const NS = Math.max(1, Math.min(9, P.seeds || 1)), seedList = ['match', ...Array.from({ length: NS - 1 }, (_, i) => `match${i + 2}`)]; // (P2) seeds 2..9 per-match salts
+    if (NS >= 2) { // picker pool labels: the mean over NS per-match seeds ('match', 'match2', .. 'match<NS>'; NS 2 = the original pair)
+      const sx = [sc, ...seedList.slice(1).map((sd) => rehearseCandidatesForTraining(m, ps, C.chosen, C.cands, { seed: sd }) || [])];
       const q3 = (x) => (x ? [x.leaks, +Object.values(x.lg || {}).reduce((a, b) => a + b, 0).toFixed(3), x.kills] : null);
-      ss = sc.map((a, j) => [q3(a), q3(s2[j])]);
-      sc = sc.map((a, j) => { const b = s2[j]; if (!a || !b) return a || b || null; const lg = {}; for (const k of new Set([...Object.keys(a.lg || {}), ...Object.keys(b.lg || {})])) lg[k] = ((a.lg?.[k] || 0) + (b.lg?.[k] || 0)) / 2;
-        return { leaks: (a.leaks + b.leaks) / 2, boss: (a.boss + b.boss) / 2, kills: (a.kills + b.kills) / 2, lg }; });
+      ss = sc.map((_, j) => sx.map((r) => q3(r[j])));
+      sc = sc.map((_, j) => { const xs = sx.map((r) => r[j]).filter(Boolean); if (!xs.length) return null; if (xs.length === 1) return xs[0]; const n = xs.length, lg = {};
+        for (const k of new Set(xs.flatMap((x) => Object.keys(x.lg || {})))) lg[k] = xs.reduce((t, x) => t + (x.lg?.[k] || 0), 0) / n;
+        return { leaks: xs.reduce((t, x) => t + x.leaks, 0) / n, boss: xs.reduce((t, x) => t + x.boss, 0) / n, kills: xs.reduce((t, x) => t + x.kills, 0) / n, lg }; });
     }
     if (!sc[0]) return;
     const sum = (x) => Object.values(x?.lg || {}).reduce((a, b) => a + b, 0);
@@ -1280,7 +1282,7 @@ export class SPEnv {
       srch = {}; const start = C.cands[best], st = sc[best], sigs = new Set(C.cands.map(oracleSigForTraining));
       if (!C.src) C.src = C.cands.map((_, j) => (j === 0 ? 'default' : 'legacy'));
       for (const meth of P.search.methods || ['hill']) {
-        const r = teacherSearchForTraining(m, ps, C, start, st, sc[0].leaks, { method: meth, budget: P.search.budget ?? 32 });
+        const r = teacherSearchForTraining(m, ps, C, start, st, sc[0].leaks, { method: meth, budget: P.search.budget ?? 32, ...(NS > 2 ? { seeds: seedList } : {}) });
         srch[meth] = { u0: +r.u0.toFixed(3), u: +r.u.toFixed(3), evals: r.evals };
         for (const t of r.top) { const sg = oracleSigForTraining(t.plan); if (sigs.has(sg)) continue; sigs.add(sg);
           C.cands.push(t.plan); C.src.push(`search:${meth}`); C.variants.push([]); C.feats.push(layoutFeatures(m, ps, C.chosen, t.plan, C.cands[0])); sc.push(t.score); }

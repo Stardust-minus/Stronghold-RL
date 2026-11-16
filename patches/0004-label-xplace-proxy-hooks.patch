@@ -37,7 +37,7 @@ index 2130fb4f..51794b18 100644
        if (!boss && seed === 'fixed') opts = { ...opts, seed: deriveSeed(0xA11CE, `n:${m.round}:${ps.seat}`) };
 +      // picker (11-13): 'match' = a per-match label seed (training only; never the live fight's seed)
 +      if (!boss && seed === 'match') opts = { ...opts, seed: deriveSeed(0xA11CE, `nm:${m.seed}:${m.round}:${ps.seat}`) };
-+      if (!boss && seed === 'match2') opts = { ...opts, seed: deriveSeed(0xA11CE, `nm2:${m.seed}:${m.round}:${ps.seat}`) };
++      if (!boss && /^match[2-9]$/.test(seed)) opts = { ...opts, seed: deriveSeed(0xA11CE, `nm${seed.slice(5)}:${m.seed}:${m.round}:${ps.seat}`) };
 +      // picker boss labels (11-13): per-match boss rehearsal seeds (training only; never the live boss seed); faRehearsalSeed is round / seat only
 +      if (boss && (seed === 'match' || seed === 'match2')) opts = { ...opts, seed: deriveSeed(0xA11CE, `${seed === 'match' ? 'fam' : 'fam2'}:${m.seed}:${m.round}:${ps.seat}`) };
        try {
