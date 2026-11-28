@@ -189,12 +189,20 @@ if a.bc_kl > 0:
 if a.freeze_band:
     for p_ in list(net.enc['bands'].parameters()) + list(net.ptr['bands'].parameters()):
         p_.requires_grad_(False)
-opt = torch.optim.Adam([p_ for p_ in net.parameters() if p_.requires_grad], lr=a.lr, eps=1e-5)
+def _make_adam(params, lr, eps=1e-5):
+    if dev.type == 'cuda':
+        try:
+            return torch.optim.Adam(params, lr=lr, eps=eps, fused=True)
+        except Exception:
+            pass
+    return torch.optim.Adam(params, lr=lr, eps=eps)
+
+opt = _make_adam([p_ for p_ in net.parameters() if p_.requires_grad], lr=a.lr, eps=1e-5)
 import copy, threading
 actor = copy.deepcopy(net) if a.overlap else net  # T1: the network that acts; net is the learner
 actor.eval()
 value_params = list(net.value.parameters()) + (list(net.vtrunk.parameters()) if hasattr(net, 'vtrunk') else [])  # LIN-C: the critic trunk warms up with its head
-opt_v = torch.optim.Adam(value_params, lr=a.lr, eps=1e-5)  # A1: the value-only warm-up
+opt_v = _make_adam(value_params, lr=a.lr, eps=1e-5)  # A1: the value-only warm-up
 pi_params = [p_ for p_ in net.parameters() if p_.requires_grad and all(p_ is not q for q in value_params)]  # (A1) --clip-sep
 spec = net.spec
 threshold = {}
@@ -714,6 +722,7 @@ if eval_at and eval_at[0] <= steps:  # (scr0) the init's own in-run eval, before
     launch_eval(checkpoint(f'{int(steps)}')); eval_at = [x for x in eval_at if x > steps]
 while steps < a.max_steps and time.time() - t0 < a.hours * 3600:
     ts = time.time(); batch_list = list(pool.poll(timeout=60)); t_sel += time.time() - ts
+    ready_batches = []
     for i, b in batch_list:
         for tid, tr, info in zip(b.term_ids, b.term_rew, b.term_info):
             key = (i, int(tid))
@@ -747,31 +756,43 @@ while steps < a.max_steps and time.time() - t0 < a.hours * 3600:
             envs[i].set_configs(STAGES[0]['configs']); env_mix[i] = auto_state['ver']
         if b.n == 0:
             pool.step(i, np.zeros(0, dtype=np.int32)); continue
+        ready_batches.append((i, b))
+    if ready_batches:
         tf = time.time()
+        if len(ready_batches) == 1:
+            obs_cat, mask_cat = ready_batches[0][1].obs, ready_batches[0][1].mask
+        else:
+            obs_cat = np.concatenate([b.obs for _, b in ready_batches], axis=0)
+            mask_cat = np.concatenate([b.mask for _, b in ready_batches], axis=0)
         with torch.no_grad():
             if REC:  # (A3) each trajectory's state before this decision (zeros at its first), stored with the transition
-                H_in = np.stack([hstate.get((i, int(b.ids[k])), h_zero) for k in range(b.n)])
+                H_in = np.stack([hstate.get((i, int(b.ids[k])), h_zero) for i, b in ready_batches for k in range(b.n)])
                 with AMP():
-                    logits, v, h_new = actor(torch.from_numpy(np.array(b.obs)).to(dev), torch.from_numpy(np.array(b.mask)).to(dev), torch.from_numpy(H_in).to(dev))
+                    logits, v, h_new = actor(torch.from_numpy(obs_cat).to(dev), torch.from_numpy(mask_cat).to(dev), torch.from_numpy(H_in).to(dev))
                 h_new = h_new.float().cpu().numpy()
             else:
                 with AMP():
-                    logits, v = actor(torch.from_numpy(np.array(b.obs)).to(dev), torch.from_numpy(np.array(b.mask)).to(dev))
+                    logits, v = actor(torch.from_numpy(obs_cat).to(dev), torch.from_numpy(mask_cat).to(dev))
             logits, v = logits.float(), v.float()
             probs = torch.softmax(logits, 1)
             acts = torch.multinomial(probs, 1, generator=gen).squeeze(1)
             lp = torch.log(probs.gather(1, acts[:, None]).squeeze(1).clamp_min(1e-12))
-        acts_np = acts.int().cpu().numpy(); lp_np = lp.cpu().numpy(); v_np = v.cpu().numpy(); t_fwd += time.time() - tf
-        for k in range(b.n):
-            key = (i, int(b.ids[k]))
-            if key in pending:
-                finalize(key, float(b.rew[k]), float(v_np[k]), False)
-            pending[key] = {'obs': b.obs[k].astype(np.float16), 'mask': b.mask[k].copy(), 'a': int(acts_np[k]), 'logp': float(lp_np[k]), 'v': float(v_np[k]),
-                            'kind': int(b.kinds[k])}
-            if REC:
-                pending[key]['h'] = H_in[k]; hstate[key] = h_new[k]
-        pool.step(i, acts_np)
-        steps += b.n; sps_steps += b.n
+        acts_all = acts.int().cpu().numpy(); lp_all = lp.cpu().numpy(); v_all = v.cpu().numpy(); t_fwd += time.time() - tf
+        off = 0
+        for i, b in ready_batches:
+            end = off + b.n
+            acts_np, lp_np, v_np = acts_all[off:end], lp_all[off:end], v_all[off:end]
+            for k in range(b.n):
+                key = (i, int(b.ids[k]))
+                if key in pending:
+                    finalize(key, float(b.rew[k]), float(v_np[k]), False)
+                pending[key] = {'obs': b.obs[k].astype(np.float16), 'mask': b.mask[k].copy(), 'a': int(acts_np[k]), 'logp': float(lp_np[k]), 'v': float(v_np[k]),
+                                'kind': int(b.kinds[k])}
+                if REC:
+                    pending[key]['h'] = H_in[off + k]; hstate[key] = h_new[off + k]
+            pool.step(i, acts_np)
+            steps += b.n; sps_steps += b.n
+            off = end
     if a.overlap and upd_thread is not None:
         if upd_thread.is_alive() and ready < 2 * a.rollout:
             continue  # keep collecting while the learner works (at most one rollout ahead)

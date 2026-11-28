@@ -45,7 +45,7 @@ class NodeEnv:
     def _send(self, t, payload=b''):
         self.p.stdin.write(struct.pack('<IB', len(payload) + 1, t) + payload)
 
-    def _read(self, n):
+    def _read_ba(self, n):
         buf = bytearray(n)
         view, got = memoryview(buf), 0
         while got < n:
@@ -53,12 +53,21 @@ class NodeEnv:
             if not k:
                 raise EOFError('environment process exited')
             got += k
-        return bytes(buf)
+        return buf
+
+    def _read(self, n):
+        return bytes(self._read_ba(n))
 
     def _recv(self):
-        (length,) = struct.unpack('<I', self._read(4))
+        (length,) = struct.unpack('<I', self._read_ba(4))
         data = self._read(length)
         return data[0], data[1:]
+
+    def _recv_view(self):
+        """Zero-copy receive into a writable bytearray (np.frombuffer views are writable for torch.from_numpy)."""
+        (length,) = struct.unpack('<I', self._read_ba(4))
+        data = self._read_ba(length)
+        return data[0], memoryview(data)[1:]
 
     def reset_async(self):
         self._send(2)
@@ -67,7 +76,7 @@ class NodeEnv:
         self._send(4, np.ascontiguousarray(actions, dtype='<i4').tobytes())
 
     def wait(self):
-        t, payload = self._recv()
+        t, payload = self._recv_view()
         assert t == 3, t
         return Batch.parse(payload, self.term_w)
 

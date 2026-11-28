@@ -64,13 +64,23 @@ def run(a, policy=None):
     pool.reset()
     left, decisions = len(envs), 0
     while left:
+        ready = []
         for i, b in pool.poll():
             if b.n == 0:
                 envs[i]._send(8); t, payload = envs[i]._recv(); stats[i] = json.loads(payload); left -= 1
                 pool.sel.unregister(envs[i].p.stdout)
                 continue
             decisions += b.n
-            pool.step(i, policy(b, i) if getattr(policy, 'rec', False) else policy(b))
+            ready.append((i, b))
+        if not ready:
+            continue
+        batch_fn = getattr(policy, 'batch', None)
+        if batch_fn is not None and len(ready) > 1:
+            for (i, _), acts in zip(ready, batch_fn(ready)):
+                pool.step(i, acts)
+        else:
+            for i, b in ready:
+                pool.step(i, policy(b, i) if getattr(policy, 'rec', False) else policy(b))
     for e in envs:
         e.close()
     out = aggregate(configs, owner, stats, decisions, 'legacy' if a.legacy else 'rl')
@@ -321,15 +331,40 @@ if __name__ == '__main__':
             if rec:
                 for tid in b.term_ids: hst.pop((i, int(tid)), None)
                 H_in = np.stack([hst.get((i, int(b.ids[k])), hz) for k in range(b.n)])
-                logits, _, h_new = net(torch.from_numpy(np.array(b.obs)).to(dev), torch.from_numpy(np.array(b.mask)).to(dev), torch.from_numpy(H_in).to(dev))
+                logits, _, h_new = net(torch.from_numpy(b.obs).to(dev), torch.from_numpy(b.mask).to(dev), torch.from_numpy(H_in).to(dev))
                 h_new = h_new.float().cpu().numpy()
                 for k in range(b.n): hst[(i, int(b.ids[k]))] = h_new[k]
             else:
-                logits, _ = net(torch.from_numpy(np.array(b.obs)).to(dev), torch.from_numpy(np.array(b.mask)).to(dev))
+                logits, _ = net(torch.from_numpy(b.obs).to(dev), torch.from_numpy(b.mask).to(dev))
             if a.greedy:
                 return logits.argmax(1).int().cpu().numpy()
             return torch.multinomial(torch.softmax(logits, 1), 1, generator=gen).squeeze(1).int().cpu().numpy()
+        @torch.no_grad()
+        def policy_batch(ready):
+            obs_cat = np.concatenate([b.obs for _, b in ready], axis=0)
+            mask_cat = np.concatenate([b.mask for _, b in ready], axis=0)
+            if rec:
+                for i, b in ready:
+                    for tid in b.term_ids: hst.pop((i, int(tid)), None)
+                H_in = np.stack([hst.get((i, int(b.ids[k])), hz) for i, b in ready for k in range(b.n)])
+                logits, _, h_new = net(torch.from_numpy(obs_cat).to(dev), torch.from_numpy(mask_cat).to(dev), torch.from_numpy(H_in).to(dev))
+                h_new = h_new.float().cpu().numpy()
+                off = 0
+                for i, b in ready:
+                    for k in range(b.n): hst[(i, int(b.ids[k]))] = h_new[off + k]
+                    off += b.n
+            else:
+                logits, _ = net(torch.from_numpy(obs_cat).to(dev), torch.from_numpy(mask_cat).to(dev))
+            if a.greedy:
+                acts_all = logits.argmax(1).int().cpu().numpy()
+            else:
+                acts_all = torch.multinomial(torch.softmax(logits, 1), 1, generator=gen).squeeze(1).int().cpu().numpy()
+            out, off = [], 0
+            for _, b in ready:
+                out.append(acts_all[off:off + b.n]); off += b.n
+            return out
         policy.rec = rec
+        policy.batch = policy_batch
     r = run(a, policy)
     r['seconds'] = round(time.time() - t0, 1)
     r['label'] = ('legacy-live' if a.legacy else 'teacher-enforce' if a.teacher else f'{a.ckpt} {"greedy" if a.greedy else "sampled"}') + f' rehearsal {a.rehearsal}'

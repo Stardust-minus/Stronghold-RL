@@ -1,0 +1,2606 @@
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/match/board.js /tmp/sp-e5cc-perf/server/match/board.js
+--- a/server/match/board.js	2026-11-28 03:48:42.002634095 +0000
++++ b/server/match/board.js	2026-11-28 04:01:51.256414810 +0000
+@@ -44,7 +44,43 @@
+ 
+ export const FIELD = GEO.FIELD; // { r0: 9, r1: 12, c0: 2, c1: 10 }
+ export const tileKey = (r, c) => `${r},${c}`;
+-export const parseKey = (k) => { const [r, c] = String(k).split(',').map(Number); return [r, c]; };
++export const parseKey = (k) => {
++  if (typeof k === 'string') {
++    const len = k.length;
++    if (len >= 3 && len <= 5) {
++      // Fast path for 'r,c' with 1-2 digit non-negative ints (e.g. '9,3', '12,10')
++      const c0 = k.charCodeAt(0) - 48;
++      if (c0 >= 0 && c0 <= 9) {
++        const c1 = k.charCodeAt(1);
++        if (c1 === 44) { // ','
++          const d0 = k.charCodeAt(2) - 48;
++          if (d0 >= 0 && d0 <= 9) {
++            if (len === 3) return [c0, d0];
++            if (len === 4) {
++              const d1 = k.charCodeAt(3) - 48;
++              if (d1 >= 0 && d1 <= 9) return [c0, d0 * 10 + d1];
++            }
++          }
++        } else if (c1 >= 48 && c1 <= 57 && len >= 4 && k.charCodeAt(2) === 44) {
++          const r = c0 * 10 + (c1 - 48);
++          const d0 = k.charCodeAt(3) - 48;
++          if (d0 >= 0 && d0 <= 9) {
++            if (len === 4) return [r, d0];
++            if (len === 5) {
++              const d1 = k.charCodeAt(4) - 48;
++              if (d1 >= 0 && d1 <= 9) return [r, d0 * 10 + d1];
++            }
++          }
++        }
++      }
++    }
++    const i = k.indexOf(',');
++    if (i >= 0) return [+k.slice(0, i), +k.slice(i + 1)];
++    return [+k, undefined];
++  }
++  const [r, c] = String(k).split(',').map(Number);
++  return [r, c];
++};
+ /** A board piece's direction (default RIGHT). */
+ export const pieceDir = (piece) => (piece && isDir(piece.dir) ? piece.dir : DEFAULT_DIR);
+ /** An intent's optional direction: undefined / null ⇒ RIGHT, a direction name ⇒ itself, anything else ⇒ null (invalid). */
+@@ -223,9 +259,13 @@
+  * column (Battle.start; mergeTile follows that one).
+  */
+ export function boardOrder(board) {
+-  return [...board.entries()]
+-    .map(([k, p]) => { const [r, c] = parseKey(k); return { r, c, piece: p }; })
+-    .sort((a, b) => b.r - a.r || a.c - b.c);
++  const out = [];
++  for (const [k, p] of board) {
++    const [r, c] = parseKey(k);
++    out.push({ r, c, piece: p });
++  }
++  out.sort((a, b) => b.r - a.r || a.c - b.c);
++  return out;
+ }
+ 
+ /**
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/match/bondsMeta.js /tmp/sp-e5cc-perf/server/match/bondsMeta.js
+--- a/server/match/bondsMeta.js	2026-11-28 03:48:42.002634095 +0000
++++ b/server/match/bondsMeta.js	2026-11-28 04:01:51.271414768 +0000
+@@ -36,10 +36,31 @@
+  * @param {Record<string, string>|null} [rules] the room's rule switches; omitted keeps the official pairing
+  * @returns {string[]}
+  */
++const EMPTY_BONDS = Object.freeze([]);
++const THRESH_CACHE = new WeakMap();
++
++/** Internal read-only bonds of a chess piece (callers must not mutate the returned array). */
++function pieceBondsRO(gd, piece, rules = null) {
++  const c = gd.chess(piece.id);
++  const base = c && Array.isArray(c.bonds) ? c.bonds : EMPTY_BONDS;
++  const items = piece.items;
++  if (!items || !items.length) return base;
++  const mode = ruleOption(rules, 'morphPairing');
++  const granted = grantedBondsByMorph(items, (id) => gd.item(id), { mode, bondOk: (id) => !!gd.bond(id) });
++  if (!granted.length) return base;
++  const out = base.slice();
++  for (let i = 0; i < granted.length; i++) {
++    const b = granted[i];
++    if (!out.includes(b)) out.push(b);
++  }
++  return out;
++}
++
+ export function pieceBonds(gd, piece, rules = null) {
+   const c = gd.chess(piece.id);
+   const out = c && Array.isArray(c.bonds) ? c.bonds.slice() : [];
+-  const items = Array.isArray(piece.items) ? piece.items : [];
++  const items = piece.items;
++  if (!items || !items.length) return out;
+   const mode = ruleOption(rules, 'morphPairing');
+   for (const b of grantedBondsByMorph(items, (id) => gd.item(id), { mode, bondOk: (id) => !!gd.bond(id) })) {
+     if (!out.includes(b)) out.push(b);
+@@ -49,42 +70,90 @@
+ 
+ /**
+  * Who carries which bond (computeBonds' and offBondCounts' shared first step): bondId → Set(baseId) on the board / in
+- * the hand (the 5 temporary slots never count), bondId → Set(baseId|golden) on the board, and the elite chess on the board.
++ * the hand (the 5 temporary slots never count), bondId → Set(baseId|golden) on the board (DEPUTY_BOND only), and the elite chess on the board.
+  */
+ function membership(gd, ps) {
+-  const boardChess = [];
+-  for (const p of ps.board.values()) if (p && p.kind === 'chess') boardChess.push(p);
+-  const handChess = ps.hand.filter((p) => p && p.kind === 'chess');
+   const onBoard = new Map();
+-  const onBoardVariant = new Map();
++  let deputyVariant = null;
+   const inHand = new Map();
+-  const add = (m, bond, key) => { let s = m.get(bond); if (!s) m.set(bond, (s = new Set())); s.add(key); };
+-  for (const p of boardChess) {
+-    const base = gd.baseIdOf(p.id);
+-    const golden = gd.isGolden(p.id);
+-    for (const b of pieceBonds(gd, p, ps.m?.rules)) { add(onBoard, b, base); add(onBoardVariant, b, `${base}|${golden ? 1 : 0}`); }
++  const rules = ps.m?.rules;
++  let goldenOnBoard = 0;
++  const board = ps.board;
++  if (Array.isArray(board)) {
++    for (let j = 0, bn = board.length; j < bn; j++) {
++      const p = board[j];
++      if (!p || p.kind !== 'chess') continue;
++      const base = gd.baseIdOf(p.id);
++      const golden = gd.isGolden(p.id);
++      if (golden) goldenOnBoard++;
++      const bs = pieceBondsRO(gd, p, rules);
++      for (let i = 0; i < bs.length; i++) {
++        const b = bs[i];
++        let s = onBoard.get(b);
++        if (!s) onBoard.set(b, (s = new Set()));
++        s.add(base);
++        if (b === DEPUTY_BOND) {
++          if (!deputyVariant) deputyVariant = new Set();
++          deputyVariant.add(golden ? `${base}|1` : base);
++        }
++      }
++    }
++  } else {
++    for (const p of board.values()) {
++      if (!p || p.kind !== 'chess') continue;
++      const base = gd.baseIdOf(p.id);
++      const golden = gd.isGolden(p.id);
++      if (golden) goldenOnBoard++;
++      const bs = pieceBondsRO(gd, p, rules);
++      for (let i = 0; i < bs.length; i++) {
++        const b = bs[i];
++        let s = onBoard.get(b);
++        if (!s) onBoard.set(b, (s = new Set()));
++        s.add(base);
++        if (b === DEPUTY_BOND) {
++          if (!deputyVariant) deputyVariant = new Set();
++          deputyVariant.add(golden ? `${base}|1` : base);
++        }
++      }
++    }
+   }
+-  for (const p of handChess) {
++  const hand = ps.hand;
++  for (let j = 0; j < hand.length; j++) {
++    const p = hand[j];
++    if (!p || p.kind !== 'chess') continue;
+     const base = gd.baseIdOf(p.id);
+-    for (const b of pieceBonds(gd, p, ps.m?.rules)) add(inHand, b, base);
++    const bs = pieceBondsRO(gd, p, rules);
++    for (let i = 0; i < bs.length; i++) {
++      const b = bs[i];
++      let s = inHand.get(b);
++      if (!s) inHand.set(b, (s = new Set()));
++      s.add(base);
++    }
+   }
+-  return { onBoard, onBoardVariant, inHand, goldenOnBoard: boardChess.filter((p) => gd.isGolden(p.id)).length };
++  return { onBoard, deputyVariant, inHand, goldenOnBoard };
+ }
+ 
+ /** A bond's member count by its counting mode (before 调和's +1), with the effects' per-bond count bonus. */
+-function rawCount(gd, id, mem, ps) {
+-  const bond = gd.bond(id);
++function rawCount(gd, id, mem, ps, bond = gd.bond(id)) {
+   let count;
+   if (bond.countMode === 'BOARD_ALL_CHESS' || bond.thresholdTemplate === 'count_threshold_upward_golden') {
+     count = mem.goldenOnBoard;
+   } else if (bond.countMode === 'BOARD_AND_DECK') {
+-    const s = new Set([...(mem.onBoard.get(id) || []), ...(mem.inHand.get(id) || [])]);
+-    count = s.size;
++    const ob = mem.onBoard.get(id);
++    const ih = mem.inHand.get(id);
++    if (!ob) count = ih ? ih.size : 0;
++    else if (!ih) count = ob.size;
++    else {
++      count = ob.size;
++      for (const x of ih) if (!ob.has(x)) count++;
++    }
+   } else {
+-    count = (mem.onBoard.get(id) || new Set()).size;
++    const ob = mem.onBoard.get(id);
++    count = ob ? ob.size : 0;
+   }
+-  const bonus = ps.bondCountBonus || {};
+-  return Math.max(0, count + (Number.isInteger(bonus[id]) ? bonus[id] : 0));
++  const bonus = ps.bondCountBonus;
++  const bv = bonus ? bonus[id] : undefined;
++  return Math.max(0, count + (Number.isInteger(bv) ? bv : 0));
+ }
+ 
+ const layersIn = (ps, id) => {
+@@ -92,46 +161,48 @@
+   return Number.isFinite(v) && v > 0 ? v : 0;
+ };
+ 
+-/**
+- * Compute every bond's state for a player. `harmony` (only present when it applies) = the +1 that 调和 added to `count`.
+- * @param {import('./gamedata.js').GameData} gd
+- * @param {{ board: Map<string, any>, hand: Array<any>, layers: Record<string, number>, bondCountBonus?: Record<string, number> }} ps
+- * @returns {Record<string, { count: number, active: boolean, tier: number, layers: number, harmony?: number }>}
+- */
+ export function computeBonds(gd, ps) {
+   const mem = membership(gd, ps);
+-  const { onBoard, onBoardVariant } = mem;
++  const { onBoard, deputyVariant } = mem;
+ 
+   /** @type {Record<string, { count: number, active: boolean, tier: number, layers: number, harmony?: number }>} */
+   const out = {};
+-  const layersOf = (id) => layersIn(ps, id);
+-  const bonus = ps.bondCountBonus || {};
+-  const bonusOf = (id) => (Number.isInteger(bonus[id]) ? bonus[id] : 0);
++  const bonus = ps.bondCountBonus;
++  const layers = ps.layers;
++  const bondIds = gd.bondIds;
++  const inactive = gd.modeInactiveBonds;
+ 
+   // first pass: raw counts
+   const raw = {};
+-  for (const id of gd.bondIds) {
+-    if (gd.modeInactiveBonds.has(id)) continue;
+-    raw[id] = rawCount(gd, id, mem, ps);
++  const activeIds = [];
++  for (let i = 0; i < bondIds.length; i++) {
++    const id = bondIds[i];
++    if (inactive.has(id)) continue;
++    raw[id] = rawCount(gd, id, mem, ps, gd.bond(id));
++    activeIds.push(id);
+   }
+   // 调和: +1 to core bonds with ≥ 1 real board member while it is active
+   const harmony = gd.bond(HARMONY_BOND);
+-  const harmonyActive = harmony && raw[HARMONY_BOND] != null && tierFor(harmony, raw[HARMONY_BOND]) >= 1;
+-  for (const id of Object.keys(raw)) {
++  const harmonyActive = !!(harmony && raw[HARMONY_BOND] != null && tierFor(harmony, raw[HARMONY_BOND]) >= 1);
++  for (let idx = 0; idx < activeIds.length; idx++) {
++    const id = activeIds[idx];
+     const bond = gd.bond(id);
+     const harmonyBonus = harmonyActive && bond.isCore && (onBoard.get(id)?.size ?? 0) >= 1 ? 1 : 0;
+     const count = raw[id] + harmonyBonus;
+     let tier = tierFor(bond, count);
+     if (id === DEPUTY_BOND && tier >= 1) {
+       // upper tiers: operators differing in name OR elite state
+-      const variants = (onBoardVariant.get(id)?.size ?? 0) + bonusOf(id);
+-      const th = thresholdsOf(bond);
++      const bv = bonus ? bonus[id] : undefined;
++      const variants = (deputyVariant ? deputyVariant.size : 0) + (Number.isInteger(bv) ? bv : 0);
++      const th = thresholdsOfRO(bond);
+       let t = 1;
+       for (let i = 1; i < th.length; i++) if (variants >= th[i]) t = i + 1;
+       tier = t;
+     }
+-    out[id] = { count, active: tier >= 1, tier, layers: layersOf(id) };
+-    if (harmonyBonus) out[id].harmony = harmonyBonus;
++    const lv = layers && layers[id];
++    const entry = { count, active: tier >= 1, tier, layers: Number.isFinite(lv) && lv > 0 ? lv : 0 };
++    if (harmonyBonus) entry.harmony = harmonyBonus;
++    out[id] = entry;
+   }
+   return out;
+ }
+@@ -158,22 +229,30 @@
+   return out;
+ }
+ 
++function thresholdsOfRO(bond) {
++  let th = THRESH_CACHE.get(bond);
++  if (th !== undefined) return th;
++  if (Array.isArray(bond.thresholds) && bond.thresholds.length) th = Object.freeze(bond.thresholds.filter((n) => Number.isFinite(n)).sort((a, b) => a - b));
++  else if (Number.isFinite(bond.activeCount)) th = Object.freeze([bond.activeCount]);
++  else th = Object.freeze([2]);
++  THRESH_CACHE.set(bond, th);
++  return th;
++}
++
+ /** Ascending member-count thresholds of a bond (fallback: activeCount). */
+ export function thresholdsOf(bond) {
+-  if (Array.isArray(bond.thresholds) && bond.thresholds.length) return bond.thresholds.filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+-  if (Number.isFinite(bond.activeCount)) return [bond.activeCount];
+-  return [2];
++  return thresholdsOfRO(bond).slice();
+ }
+ 
+ /** Tier for a member count (downward bonds: 1 while 1 ≤ count ≤ maxCount). */
+ export function tierFor(bond, count) {
+-  const th = thresholdsOf(bond);
++  const th = thresholdsOfRO(bond);
+   if (bond.thresholdTemplate === 'count_threshold_downward') {
+     const max = Number.isFinite(bond.maxCount) ? bond.maxCount : th[0];
+     return count >= th[0] && count <= max ? 1 : 0;
+   }
+   let t = 0;
+-  for (const n of th) if (count >= n) t++;
++  for (let i = 0; i < th.length; i++) if (count >= th[i]) t++;
+   return t;
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/match/bot.js /tmp/sp-e5cc-perf/server/match/bot.js
+--- a/server/match/bot.js	2026-11-28 03:48:42.239633429 +0000
++++ b/server/match/bot.js	2026-11-28 04:01:51.294414703 +0000
+@@ -1129,18 +1129,56 @@
+  * Score of a deployed set: unit values + the bonds it activates (exact tiers via bondsMeta.computeBonds, hand
+  * members still count for BOARD_AND_DECK bonds) + composition (blockers, anti-air when the wave flies, ≤ 2 healers).
+  */
+-function lineupScore(m, ps, set, ctx, handSlots = countFree(ps.hand)) {
++function inSetUid(set, uid) {
++  for (let i = 0; i < set.length; i++) if (set[i].uid === uid) return true;
++  return false;
++}
++
++function lineupScore(m, ps, set, ctx, handSlots = countFree(ps.hand), prep = null) {
+   const gd = ps?.gd || m.gd;
+-  const board = new Map();
+-  set.forEach((p, i) => board.set(`x${i}`, p));
+-  const inSet = new Set(set.map((p) => p.uid));
+-  // arrangeSteps withdraws unchosen board chess before deployment, or sells them when the hand has no room.
+-  const withdrawn = [...ps.board.values()].filter((p) => p.kind === 'chess' && !inSet.has(p.uid)).slice(0, handSlots);
+-  const hand = [...ps.hand.filter((p) => p && !inSet.has(p.uid)), ...withdrawn];
+-  const bonds = computeBonds(gd, { board, hand, layers: ps.layers, bondCountBonus: ps.bondCountBonus });
++  let hand;
++  if (prep) {
++    hand = prep.handBuf;
++    hand.length = 0;
++    const hc = prep.handChess;
++    for (let i = 0; i < hc.length; i++) { const p = hc[i]; if (!inSetUid(set, p.uid)) hand.push(p); }
++    const bc = prep.boardChess;
++    let w = 0;
++    for (let i = 0; i < bc.length && w < handSlots; i++) { const p = bc[i]; if (!inSetUid(set, p.uid)) { hand.push(p); w++; } }
++  } else {
++    const inSet = new Set(set.map((p) => p.uid));
++    // arrangeSteps withdraws unchosen board chess before deployment, or sells them when the hand has no room.
++    const withdrawn = [...ps.board.values()].filter((p) => p.kind === 'chess' && !inSet.has(p.uid)).slice(0, handSlots);
++    hand = [...ps.hand.filter((p) => p && !inSet.has(p.uid)), ...withdrawn];
++  }
++  const bonds = computeBonds(gd, { board: set, hand, layers: ps.layers, bondCountBonus: ps.bondCountBonus });
+   let v = 0;
+-  for (const p of set) v += unitBase(m, p, ctx);
+-  for (const [id, b] of Object.entries(bonds)) {
++  let blockers = 0;
++  let air = 0;
++  let healers = 0;
++  if (prep) {
++    const pmeta = prep.pmeta;
++    for (let i = 0; i < set.length; i++) {
++      const info = pmeta.get(set[i].uid);
++      v += info.uBase;
++      blockers += info.blocker;
++      air += info.air;
++      healers += info.healer;
++    }
++  } else {
++    for (const p of set) {
++      v += unitBase(m, p, ctx);
++      const c = chessRec(m, p.id, ps);
++      if (isBlocker(c)) blockers++;
++      if (hitsFly(c)) air++;
++      if (isHealer(c)) healers++;
++    }
++  }
++  const bondIds = gd.bondIds;
++  for (let bi = 0; bi < bondIds.length; bi++) {
++    const id = bondIds[bi];
++    const b = bonds[id];
++    if (!b) continue;
+     // every deployed focus member counts on the way to the next threshold (a swap alone never reaches the 6-member tier)
+     if (id === ctx.focus) {
+       const bond = gd.bond(id);
+@@ -1155,10 +1193,6 @@
+     // −90 % damage taken) is worth more than one more tier
+     if (bond?.isCore && Array.isArray(bond.thresholds) && b.tier === bond.thresholds.length && bond.thresholds[bond.thresholds.length - 1] > ps.deployCap) v += TOP_ABOVE_CAP;
+   }
+-  let blockers = 0;
+-  let air = 0;
+-  let healers = 0;
+-  for (const p of set) { const c = chessRec(m, p.id, ps); if (isBlocker(c)) blockers++; if (hitsFly(c)) air++; if (isHealer(c)) healers++; }
+   // (§37.62 a damage lineup has no blocker or solo healer terms: a Final Assault seldom leaks)
+   const damage = ctx.faDps > 0;
+   if (!damage) v -= Math.max(0, Math.min(2, ctx.roles.blockers) - blockers) * 15;
+@@ -1178,9 +1212,24 @@
+   const gd = ps?.gd || m.gd;
+   const all = ps.allChess();
+   const cap = Math.min(ps.deployCap, all.length);
+-  const value = new Map(all.map((p) => [p.uid, pieceValue(m, ps, p, ctx)]));
++  // Precompute piece-invariant metadata once for all hill-climbing trials in this chooseLineup call
++  const pmeta = new Map();
++  const value = new Map();
++  for (let i = 0; i < all.length; i++) {
++    const p = all[i];
++    const c = chessRec(m, p.id, ps);
++    const uBase = unitBase(m, p, ctx);
++    const sig = p.items && p.items.length ? `${p.id}|${p.items.map((it) => it.id).sort().join('+')}` : `${p.id}|`;
++    pmeta.set(p.uid, { uBase, sig, blocker: isBlocker(c) ? 1 : 0, air: hitsFly(c) ? 1 : 0, healer: isHealer(c) ? 1 : 0 });
++    value.set(p.uid, c ? uBase + bondValue(m, c, ownedBonds(m, ps, p.uid), ctx.focus, ctx.second) * 0.8 : 0);
++  }
++  const boardChess = [];
++  for (const p of ps.board.values()) if (p.kind === 'chess') boardChess.push(p);
++  const handChess = [];
++  for (let i = 0; i < ps.hand.length; i++) { const p = ps.hand[i]; if (p && p.kind === 'chess') handChess.push(p); }
++  const prep = { pmeta, boardChess, handChess, handSlots: countFree(ps.hand), handBuf: [] };
+   const seed = all.slice().sort((a, b) => value.get(b.uid) - value.get(a.uid) || a.uid - b.uid);
+-  let best = climbLineup(m, ps, ctx, seed.slice(0, cap), seed.slice(cap));
++  let best = climbLineup(m, ps, ctx, seed.slice(0, cap), seed.slice(cap), prep);
+   for (const id of gd.bondIds) {
+     const bond = gd.bond(id);
+     if (!bond || !bond.isCore || botBondUnavailable(m, id) || !Array.isArray(bond.thresholds)) continue;
+@@ -1202,7 +1251,7 @@
+       const inPick = new Set(pick.map((p) => p.uid));
+       const start = pick.concat(seed.filter((p) => !inPick.has(p.uid))).slice(0, cap);
+       const used = new Set(start.map((p) => p.uid));
+-      const run = climbLineup(m, ps, ctx, start, seed.filter((p) => !used.has(p.uid)));
++      const run = climbLineup(m, ps, ctx, start, seed.filter((p) => !used.has(p.uid)), prep);
+       if (run.score > best.score + 0.5) best = run;
+     }
+     const t = bond.thresholds.filter((x) => x > 3 && x <= Math.min(cap, members.length)).pop();
+@@ -1210,36 +1259,42 @@
+     const core = new Set(members.slice(0, t).map((p) => p.uid));
+     const start = members.slice(0, t).concat(seed.filter((p) => !core.has(p.uid))).slice(0, cap);
+     const used = new Set(start.map((p) => p.uid));
+-    const run = climbLineup(m, ps, ctx, start, seed.filter((p) => !used.has(p.uid)));
++    const run = climbLineup(m, ps, ctx, start, seed.filter((p) => !used.has(p.uid)), prep);
+     if (run.score > best.score + 0.5) best = run;
+   }
+   return best;
+ }
+ 
+-function climbLineup(m, ps, ctx, set0, bench0) {
++function climbLineup(m, ps, ctx, set0, bench0, prep = null) {
+   let set = set0.slice();
+   let bench = bench0.slice();
+-  let score = lineupScore(m, ps, set, ctx);
++  const handSlots = prep ? prep.handSlots : countFree(ps.hand);
++  let score = lineupScore(m, ps, set, ctx, handSlots, prep);
+   // identical pieces (same chess, same items — a bond can hang on an item pair) score alike: only the first is tried
+-  const sig = (p) => `${p.id}|${(p.items || []).map((it) => it.id).sort().join('+')}`;
++  const pmeta = prep ? prep.pmeta : null;
++  const sig = pmeta ? (p) => pmeta.get(p.uid).sig : (p) => `${p.id}|${(p.items || []).map((it) => it.id).sort().join('+')}`;
++  const trial = set.slice();
+   for (let iter = 0; iter < 12 && bench.length; iter++) {
+     let best = null;
+     const tried = new Set();
+     for (let j = 0; j < bench.length; j++) {
+-      const sj = sig(bench[j]);
++      const bj = bench[j];
++      const sj = sig(bj);
+       if (tried.has(sj)) continue;
+       tried.add(sj);
+       for (let i = 0; i < set.length; i++) {
+-        if (sig(set[i]) === sj) continue;
+-        const trial = set.slice();
+-        trial[i] = bench[j];
+-        const s = lineupScore(m, ps, trial, ctx);
++        const si = set[i];
++        if (sig(si) === sj) continue;
++        trial[i] = bj;
++        const s = lineupScore(m, ps, trial, ctx, handSlots, prep);
++        trial[i] = si;
+         if (s > score + 0.5 && (!best || s > best.s || (s === best.s && (i < best.i || (i === best.i && j < best.j))))) best = { i, j, s };
+       }
+     }
+     if (!best) break;
+     const out = set[best.i];
+     set[best.i] = bench[best.j];
++    trial[best.i] = set[best.i];
+     bench[best.j] = out;
+     score = best.s;
+   }
+@@ -1680,6 +1735,43 @@
+  * blockers (1 + healHold) ×) and takes the DPS of every unit whose range covers that tile (flyers: anti-air only).
+  * Value = Σρ n × (1 − e^(−exposure / (kill × hp))) — the expected enemies killed.
+  */
++const COORD_OFF = 16;
++const COORD_SIZE = 4096; // 64 x 64 covering r, c in [-16, 47]
++const coordIdx = (r, c) => ((r + COORD_OFF) << 6) | (c + COORD_OFF);
++const inCoordBox = (r, c) => r >= -16 && r < 48 && c >= -16 && c < 48;
++
++const RANGE_INFO_CACHE = new WeakMap();
++/** Precomputed deduplicated rotated range offsets and directional shape equivalence per rangeGrid. */
++function rangeInfoOf(rec) {
++  const grid = rec && Array.isArray(rec.rangeGrid) && rec.rangeGrid.length ? rec.rangeGrid : DEFAULT_MELEE_RANGE;
++  let info = RANGE_INFO_CACHE.get(grid);
++  if (info) return info;
++  const dirs = [];
++  const shapeMap = new Map();
++  const uniqueIdx = [];
++  for (let d = 0; d < PLAN_DIRS.length; d++) {
++    const dir = PLAN_DIRS[d];
++    const seen = new Set();
++    const pairs = [];
++    for (let i = 0; i < grid.length; i++) {
++      const [a, b] = rotateOffset(grid[i][0], grid[i][1], dir);
++      const pk = (a + 64) * 128 + (b + 64);
++      if (seen.has(pk)) continue;
++      seen.add(pk);
++      pairs.push([a, b]);
++    }
++    const offs = new Int8Array(pairs.length * 2);
++    for (let i = 0; i < pairs.length; i++) { offs[i * 2] = pairs[i][0]; offs[i * 2 + 1] = pairs[i][1]; }
++    const skey = pairs.map(([a, b]) => `${a},${b}`).sort().join(' ');
++    let shapeId = shapeMap.get(skey);
++    if (shapeId === undefined) { shapeId = shapeMap.size; shapeMap.set(skey, shapeId); uniqueIdx.push(d); }
++    dirs.push({ dir, offs, shapeId });
++  }
++  info = { dirs, uniqueIdx };
++  RANGE_INFO_CACHE.set(grid, info);
++  return info;
++}
++
+ export class Layout {
+   constructor(model, params) {
+     this.model = model;
+@@ -1690,7 +1782,7 @@
+   /** Aggregate the committed prefix once for one piece's synchronous candidate search (never across a yield). */
+   prepare() {
+     const index = new Map();
+-    const routes = this.model.routes.map(rt => ({ rt, slots: rt.tiles.map(k => {
++    const routes = this.model.routes.map((rt) => ({ rt, slots: rt.tiles.map((k) => {
+       if (!index.has(k)) index.set(k, index.size);
+       return index.get(k);
+     }) }));
+@@ -1711,7 +1803,158 @@
+       const i = index.get(u.key);
+       if (i !== undefined) base.blocks[i] += u.block;
+     }
+-    return { index, routes, base, work: arrays() };
++    const work = arrays();
++    work.g.set(base.g); work.a.set(base.a); work.heals.set(base.heals);
++    work.blocks.set(base.blocks); work.covered.set(base.covered);
++    // Flat coordinate tables & per-route base values for zero-alloc valueFast()
++    const slotOf = new Int16Array(COORD_SIZE).fill(-1);
++    for (const [k, si] of index) {
++      const [r, c] = parseKey(k);
++      if (inCoordBox(r, c)) slotOf[coordIdx(r, c)] = si;
++    }
++    const groundMask = new Uint8Array(COORD_SIZE);
++    for (const k of this.model.ground.keys()) {
++      const [r, c] = parseKey(k);
++      if (inCoordBox(r, c)) groundMask[coordIdx(r, c)] = 1;
++    }
++    const p = this.p;
++    const lead = this.model.lead;
++    const bodyTiles = p.holdTiles instanceof Set ? p.holdTiles : lead ? lead.tiles : null;
++    let bodyMask = null;
++    if (bodyTiles && p.body > 0) {
++      bodyMask = new Uint8Array(COORD_SIZE);
++      for (const k of bodyTiles) {
++        const [r, c] = parseKey(k);
++        if (inCoordBox(r, c)) bodyMask[coordIdx(r, c)] = 1;
++      }
++    }
++    const slotRoutes = Array.from({ length: index.size }, () => []);
++    const baseRouteVal = new Float64Array(routes.length);
++    for (let ri = 0; ri < routes.length; ri++) {
++      const { rt, slots } = routes[ri];
++      let exp = 0, lastBlock = -Infinity;
++      for (let i = 0; i < slots.length; i++) {
++        const j = slots[i];
++        const sr = slotRoutes[j];
++        if (!sr.length || sr[sr.length - 1] !== ri) sr.push(ri);
++        let t = rt.tileTime + (i < 2 && rt.dwell ? rt.dwell : 0);
++        if (!rt.fly && base.blocks[j] > 0) {
++          const fresh = i - lastBlock >= p.spread;
++          t += p.hold * base.blocks[j] * (fresh ? 1 : p.secondHold) * (1 + p.healHold * Math.min(2, base.heals[j]));
++          lastBlock = i;
++        }
++        if (base.covered[j]) exp += t * (rt.fly ? base.a[j] : base.g[j]);
++      }
++      baseRouteVal[ri] = rt.n * (1 - Math.exp(-exp / (p.kill * rt.hp)));
++    }
++    const unitCoords = new Int16Array(this.units.length);
++    const unitR = new Int16Array(this.units.length);
++    const unitC = new Int16Array(this.units.length);
++    for (let i = 0; i < this.units.length; i++) {
++      const [ur, uc] = parseKey(this.units[i].key);
++      unitR[i] = ur; unitC[i] = uc;
++      unitCoords[i] = inCoordBox(ur, uc) ? coordIdx(ur, uc) : -1;
++    }
++    return {
++      index, routes, base, work, slotOf, groundMask, bodyMask, bodyTiles, slotRoutes, baseRouteVal,
++      touchedRoute: new Uint8Array(routes.length),
++      touchedSlots: new Int16Array(index.size + 4),
++      unitCoords, unitR, unitC,
++    };
++  }
++
++  /** Zero-alloc candidate evaluator using prepared flat coordinate tables; bit-for-bit identical to value(). */
++  valueFast(cand, prepared) {
++    const p = this.p;
++    const { routes, base, work, slotOf, groundMask, bodyMask, bodyTiles, slotRoutes, baseRouteVal, touchedRoute, touchedSlots, unitR, unitC } = prepared;
++    const r = cand.r, c = cand.c, offs = cand.offs;
++    let nt = 0;
++    for (let i = 0, n = offs.length; i < n; i += 2) {
++      const rr = r + offs[i], cc = c + offs[i + 1];
++      if (!inCoordBox(rr, cc)) continue;
++      const j = slotOf[coordIdx(rr, cc)];
++      if (j < 0) continue;
++      if (cand.ground) work.g[j] += cand.dps;
++      if (cand.air) work.a[j] += cand.dps;
++      if (cand.heal) work.heals[j]++;
++      work.covered[j] = 1;
++      touchedSlots[nt++] = j;
++      const sr = slotRoutes[j];
++      for (let k = 0; k < sr.length; k++) touchedRoute[sr[k]] = 1;
++    }
++    if (cand.block > 0 && cand.coord >= 0 && groundMask[cand.coord]) {
++      const j = slotOf[cand.coord];
++      if (j >= 0) {
++        work.blocks[j] += cand.block;
++        touchedSlots[nt++] = j;
++        const sr = slotRoutes[j];
++        for (let k = 0; k < sr.length; k++) touchedRoute[sr[k]] = 1;
++      }
++    }
++    let total = 0;
++    for (let ri = 0, rn = routes.length; ri < rn; ri++) {
++      if (!touchedRoute[ri]) { total += baseRouteVal[ri]; continue; }
++      touchedRoute[ri] = 0;
++      const { rt, slots } = routes[ri];
++      let exp = 0;
++      let lastBlock = -Infinity;
++      for (let i = 0, sn = slots.length; i < sn; i++) {
++        const j = slots[i];
++        let t = rt.tileTime + (i < 2 && rt.dwell ? rt.dwell : 0);
++        if (!rt.fly && work.blocks[j] > 0) {
++          const fresh = i - lastBlock >= p.spread;
++          t += p.hold * work.blocks[j] * (fresh ? 1 : p.secondHold) * (1 + p.healHold * Math.min(2, work.heals[j]));
++          lastBlock = i;
++        }
++        if (work.covered[j]) exp += t * (rt.fly ? work.a[j] : work.g[j]);
++      }
++      total += rt.n * (1 - Math.exp(-exp / (p.kill * rt.hp)));
++    }
++    // Restore only touched work slots from immutable base (exact, zero drift)
++    for (let i = 0; i < nt; i++) {
++      const j = touchedSlots[i];
++      work.g[j] = base.g[j]; work.a[j] = base.a[j]; work.heals[j] = base.heals[j];
++      work.blocks[j] = base.blocks[j]; work.covered[j] = base.covered[j];
++    }
++    const lead = this.model.lead;
++    const strike = lead && lead.strike;
++    if (bodyTiles && p.body > 0) {
++      const units = this.units;
++      for (let i = 0; i < units.length; i++) {
++        const u = units[i];
++        if (!u.ground || !(u.dps > 0)) continue;
++        for (const k of u.cover) if (bodyTiles.has(k)) { total += p.body * u.dps; break; }
++      }
++      if (cand.ground && cand.dps > 0) {
++        for (let i = 0, n = offs.length; i < n; i += 2) {
++          const rr = r + offs[i], cc = c + offs[i + 1];
++          if (inCoordBox(rr, cc) ? bodyMask[coordIdx(rr, cc)] : bodyTiles.has(tileKey(rr, cc))) { total += p.body * cand.dps; break; }
++        }
++      }
++    }
++    if (strike && p.strike > 0) {
++      const units = this.units, un = units.length;
++      const dps = (u) => Math.max(u.dps, STRIKE_DPS_FLOOR);
++      for (let i = 0; i < un; i++) {
++        const ui = units[i], ri = unitR[i], ci = unitC[i], si = strike.has(ui.key);
++        for (let j = i + 1; j < un; j++) {
++          if (!si && !strike.has(units[j].key)) continue;
++          if (Math.abs(ri - unitR[j]) + Math.abs(ci - unitC[j]) === 1) total -= p.strike * FA_BODY_WEIGHT * (dps(ui) + dps(units[j])) / 2;
++        }
++        if (si || strike.has(cand.key)) {
++          if (Math.abs(ri - r) + Math.abs(ci - c) === 1) total -= p.strike * FA_BODY_WEIGHT * (dps(ui) + dps(cand)) / 2;
++        }
++        if (p.strikeSafe > 0 && !ui.block && si) total -= p.strikeSafe * FA_BODY_WEIGHT * dps(ui);
++      }
++      if (p.strikeSafe > 0 && !cand.block && strike.has(cand.key)) total -= p.strikeSafe * FA_BODY_WEIGHT * dps(cand);
++    }
++    const ground = this.model.ground;
++    for (let i = 0, un = this.units.length; i < un; i++) {
++      const u = this.units[i];
++      if (!u.block && ground.has(u.key)) total -= p.roadPenalty * ground.get(u.key).flow;
++    }
++    if (!cand.block && ground.has(cand.key)) total -= p.roadPenalty * ground.get(cand.key).flow;
++    return total;
+   }
+ 
+   value(candidate = null, prepared = null) {
+@@ -1867,36 +2110,104 @@
+     let bestSafeV = -Infinity;
+     let bestHealing = -Infinity;
+     let bestNoise = -Infinity;
+-    const healed = new Set(layout.units.filter((u) => u.heal).flatMap((u) => [...u.cover]));
++    const healed = !m.wave ? new Set(layout.units.filter((u) => u.heal).flatMap((u) => [...u.cover])) : null;
++    const rinfo = rangeInfoOf(r0);
++    const baseDps = effDps(model, r0);
++    const baseBlock = isBlocker(r0) ? Math.max(1, r0.stats?.blockCnt ?? 1) : 0;
++    const baseAir = hitsFly(r0);
++    const baseGround = r0.attackKind !== 'heal' && !isHealer(r0);
++    const baseHeal = isHealer(r0);
++    const hasAirflow = model && model.airflow instanceof Map && model.airflow.size > 0;
++    const cand = { key: '', r: 0, c: 0, coord: -1, dir: 'RIGHT', dps: baseDps, atkMul: 1, air: baseAir, ground: baseGround, block: baseBlock, heal: baseHeal, offs: null };
++    const coverStamp = !m.wave && scoring ? new Int32Array(COORD_SIZE) : null;
++    let stamp = 0;
+     for (const [r, c] of legalTiles(map, cls)) {
+       const k = tileKey(r, c);
+       if (taken.has(k) || (within && !within.has(k)) || (without && without.has(k))) continue;
+       const noise = m.rngBots() * 1e-6;
+       const safety = !needsSupport ? 0 : !model.ground.has(k) ? 2 : supportedContact(model, layout.units, k) ? 1 : 0;
+-      const seen = new Set();
+-      for (const dir of PLAN_DIRS) {
+-        const u = unitOf(r0, k, r, c, dir, model);
+-        // (the same covered tiles under a different airflow ATK factor are a different candidate)
+-        const sig = `${u.atkMul}|${[...u.cover].sort().join(' ')}`;
+-        if (seen.has(sig)) continue;
+-        seen.add(sig);
+-        const value = layout.value(u, scoring);
+-        const v = value + noise + planPlacementWeight(m, ps, p.id, r, c, dir);
+-        if (v > bestV) { bestV = v; best = [k, r, c, dir]; }
+-        // [ASSUMED] On boss ties cover damage not already covered by a previously placed medic (#315).
+-        const healing = !m.wave ? layout.units.reduce((sum, ally) => sum
+-          + (u.cover.has(ally.key) && !healed.has(ally.key) ? ally.dps : 0), 0) : 0;
+-        const safeV = m.wave ? v : value;
+-        if (safety > 0 && (safety > bestSafety || (safety === bestSafety && (safeV > bestSafeV
+-          || (safeV === bestSafeV && (healing > bestHealing || (healing === bestHealing && noise > bestNoise))))))) {
+-          bestSafety = safety; bestSafeV = safeV; bestHealing = healing; bestNoise = noise;
+-          bestSafe = [k, r, c, dir];
+-        }
+-        // (the best road tile by the same value)
+-        if (preferRoad && model.ground.has(k) && v > bestRoadV) { bestRoadV = v; bestRoad = [k, r, c, dir]; }
+-        if (preferHigh && map.get(k) === 'ranged' && [...u.cover].some((ck) => model.ground.has(ck)) && v > bestHighV) {
+-          bestHighV = v;
+-          bestHigh = [k, r, c, dir];
++      const tileFlow = hasAirflow ? model.airflow.get(k) : null;
++      const rHigh = preferHigh && map.get(k) === 'ranged';
++      const onRoad = preferRoad && model.ground.has(k);
++      if (scoring) {
++        cand.key = k; cand.r = r; cand.c = c; cand.coord = inCoordBox(r, c) ? coordIdx(r, c) : -1;
++        const dirs = rinfo.dirs;
++        const idxs = tileFlow ? null : rinfo.uniqueIdx;
++        const nDirs = idxs ? idxs.length : dirs.length;
++        // When airflow exists on this tile, deduplicate (shapeId, atkMul) pairs with tiny 4-slot check
++        let sLen = 0;
++        const seenShape = tileFlow ? [0, 0, 0, 0] : null;
++        const seenMul = tileFlow ? [0, 0, 0, 0] : null;
++        for (let di = 0; di < nDirs; di++) {
++          const dEntry = dirs[idxs ? idxs[di] : di];
++          const dir = dEntry.dir;
++          const atkMul = tileFlow ? airflowAtkMul(model, k, dir) : 1;
++          if (tileFlow) {
++            let dup = false;
++            for (let si = 0; si < sLen; si++) if (seenShape[si] === dEntry.shapeId && seenMul[si] === atkMul) { dup = true; break; }
++            if (dup) continue;
++            seenShape[sLen] = dEntry.shapeId; seenMul[sLen] = atkMul; sLen++;
++          }
++          cand.dir = dir; cand.atkMul = atkMul; cand.dps = baseDps * atkMul; cand.offs = dEntry.offs;
++          const value = layout.valueFast(cand, scoring);
++          const v = value + noise + planPlacementWeight(m, ps, p.id, r, c, dir);
++          if (v > bestV) { bestV = v; best = [k, r, c, dir]; }
++          // [ASSUMED] On boss ties cover damage not already covered by a previously placed medic (#315).
++          let healing = 0;
++          if (!m.wave && safety > 0) {
++            stamp++;
++            const offs = dEntry.offs;
++            for (let oi = 0; oi < offs.length; oi += 2) {
++              const rr = r + offs[oi], cc = c + offs[oi + 1];
++              if (inCoordBox(rr, cc)) coverStamp[coordIdx(rr, cc)] = stamp;
++            }
++            const uCoords = scoring.unitCoords;
++            for (let ui = 0; ui < layout.units.length; ui++) {
++              const ally = layout.units[ui];
++              const uc = uCoords[ui];
++              if (uc >= 0 && coverStamp[uc] === stamp && !healed.has(ally.key)) healing += ally.dps;
++            }
++          }
++          const safeV = m.wave ? v : value;
++          if (safety > 0 && (safety > bestSafety || (safety === bestSafety && (safeV > bestSafeV
++            || (safeV === bestSafeV && (healing > bestHealing || (healing === bestHealing && noise > bestNoise))))))) {
++            bestSafety = safety; bestSafeV = safeV; bestHealing = healing; bestNoise = noise;
++            bestSafe = [k, r, c, dir];
++          }
++          if (onRoad && v > bestRoadV) { bestRoadV = v; bestRoad = [k, r, c, dir]; }
++          if (rHigh && v > bestHighV) {
++            const offs = dEntry.offs, gm = scoring.groundMask;
++            let coversRoad = false;
++            for (let oi = 0; oi < offs.length; oi += 2) {
++              const rr = r + offs[oi], cc = c + offs[oi + 1];
++              if (inCoordBox(rr, cc) && gm[coordIdx(rr, cc)]) { coversRoad = true; break; }
++            }
++            if (coversRoad) { bestHighV = v; bestHigh = [k, r, c, dir]; }
++          }
++        }
++      } else {
++        const seen = new Set();
++        for (const dir of PLAN_DIRS) {
++          const u = unitOf(r0, k, r, c, dir, model);
++          const sig = `${u.atkMul}|${[...u.cover].sort().join(' ')}`;
++          if (seen.has(sig)) continue;
++          seen.add(sig);
++          const value = layout.value(u, scoring);
++          const v = value + noise + planPlacementWeight(m, ps, p.id, r, c, dir);
++          if (v > bestV) { bestV = v; best = [k, r, c, dir]; }
++          const healing = !m.wave ? layout.units.reduce((sum, ally) => sum
++            + (u.cover.has(ally.key) && !healed.has(ally.key) ? ally.dps : 0), 0) : 0;
++          const safeV = m.wave ? v : value;
++          if (safety > 0 && (safety > bestSafety || (safety === bestSafety && (safeV > bestSafeV
++            || (safeV === bestSafeV && (healing > bestHealing || (healing === bestHealing && noise > bestNoise))))))) {
++            bestSafety = safety; bestSafeV = safeV; bestHealing = healing; bestNoise = noise;
++            bestSafe = [k, r, c, dir];
++          }
++          if (onRoad && v > bestRoadV) { bestRoadV = v; bestRoad = [k, r, c, dir]; }
++          if (rHigh && [...u.cover].some((ck) => model.ground.has(ck)) && v > bestHighV) {
++            bestHighV = v;
++            bestHigh = [k, r, c, dir];
++          }
+         }
+       }
+     }
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/match/gamedata.js /tmp/sp-e5cc-perf/server/match/gamedata.js
+--- a/server/match/gamedata.js	2026-11-28 03:48:42.006634084 +0000
++++ b/server/match/gamedata.js	2026-11-28 04:01:51.310414658 +0000
+@@ -20,6 +20,16 @@
+ import { equipmentCapacity } from '../../shared/itemRules.js';
+ 
+ const own = (map, id) => (map && typeof map === 'object' && typeof id === 'string' && Object.hasOwn(map, id) && map[id] && typeof map[id] === 'object' ? map[id] : null);
++const toLookupMap = (obj) => {
++  const m = new Map();
++  if (obj && typeof obj === 'object') {
++    for (const k of Object.keys(obj)) {
++      const v = obj[k];
++      if (v && typeof v === 'object') m.set(k, v);
++    }
++  }
++  return m;
++};
+ const numOr = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+ const posIntOr = (v, d) => (Number.isInteger(v) && v > 0 ? v : d);
+ /** 规程's avatar thresholds (activity_table autoChessData.constData), for data without them. */
+@@ -147,6 +157,27 @@
+     this.tuning = this.raw.tuning && typeof this.raw.tuning === 'object' ? this.raw.tuning : {};
+     /** standIn memo: chess id → composed 补位 record | null */
+     this._standIns = new Map();
++    this._chessMap = toLookupMap(this._chess);
++    this._itemsMap = toLookupMap(this._items);
++    this._bondsMap = toLookupMap(this._bonds);
++    this._rawForMaps = null;
++    this._syncRawMaps();
++    this._baseIdMap = new Map();
++    for (const [id, c] of this._chessMap) {
++      this._baseIdMap.set(id, c.baseId || (c.isGolden ? id.replace(/_b$/, '_a') : id));
++    }
++  }
++
++  _syncRawMaps() {
++    const r = this.raw;
++    this._rawForMaps = r;
++    this._bandsMap = toLookupMap(r?.bands);
++    this._garrisonsMap = toLookupMap(r?.garrisons);
++    this._effectsMap = toLookupMap(r?.effects);
++    this._enemiesMap = toLookupMap(r?.enemies);
++    this._wavesMap = toLookupMap(r?.waves);
++    this._stagesMap = toLookupMap(r?.stages);
++    this._tokensMap = toLookupMap(r?.tokens);
+   }
+ 
+   /**
+@@ -204,17 +235,17 @@
+ 
+   // ---- ids ------------------------------------------------------------------------------------------
+ 
+-  chess(id) { return own(this._chess, id); }
+-  item(id) { return own(this._items, id); }
+-  bond(id) { return own(this._bonds, id); }
+-  band(id) { return own(this.raw.bands, id); }
+-  garrison(id) { return own(this.raw.garrisons, id); }
+-  effect(id) { return own(this.raw.effects, id); }
+-  enemy(key) { return own(this.raw.enemies, key); }
+-  wave(id) { return own(this.raw.waves, id); }
+-  stage(id) { return own(this.raw.stages, id); }
++  chess(id) { return typeof id === 'string' ? (this._chessMap.get(id) ?? null) : null; }
++  item(id) { return typeof id === 'string' ? (this._itemsMap.get(id) ?? null) : null; }
++  bond(id) { return typeof id === 'string' ? (this._bondsMap.get(id) ?? null) : null; }
++  band(id) { if (this._rawForMaps !== this.raw) this._syncRawMaps(); return typeof id === 'string' ? (this._bandsMap.get(id) ?? null) : null; }
++  garrison(id) { if (this._rawForMaps !== this.raw) this._syncRawMaps(); return typeof id === 'string' ? (this._garrisonsMap.get(id) ?? null) : null; }
++  effect(id) { if (this._rawForMaps !== this.raw) this._syncRawMaps(); return typeof id === 'string' ? (this._effectsMap.get(id) ?? null) : null; }
++  enemy(key) { if (this._rawForMaps !== this.raw) this._syncRawMaps(); return typeof key === 'string' ? (this._enemiesMap.get(key) ?? null) : null; }
++  wave(id) { if (this._rawForMaps !== this.raw) this._syncRawMaps(); return typeof id === 'string' ? (this._wavesMap.get(id) ?? null) : null; }
++  stage(id) { if (this._rawForMaps !== this.raw) this._syncRawMaps(); return typeof id === 'string' ? (this._stagesMap.get(id) ?? null) : null; }
+   boss(id) { return own(this.raw.bosses, id); }
+-  token(id) { return own(this.raw.tokens, id); }
++  token(id) { if (this._rawForMaps !== this.raw) this._syncRawMaps(); return typeof id === 'string' ? (this._tokensMap.get(id) ?? null) : null; }
+   get choices() { return this.raw.choices && typeof this.raw.choices === 'object' ? this.raw.choices : {}; }
+   get factions() { return this.raw.factions && typeof this.raw.factions === 'object' ? this.raw.factions : {}; }
+ 
+@@ -240,9 +271,9 @@
+ 
+   /** Normal (base) chess id of a chess id (golden → base). */
+   baseIdOf(id) {
+-    const c = this.chess(id);
+-    if (!c) return typeof id === 'string' ? id.replace(/_b$/, '_a') : null;
+-    return c.baseId || (c.isGolden ? id.replace(/_b$/, '_a') : id);
++    if (typeof id !== 'string') return null;
++    const hit = this._baseIdMap.get(id);
++    return hit !== undefined ? hit : id.replace(/_b$/, '_a');
+   }
+ 
+   goldenIdOf(id) {
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/ai.js /tmp/sp-e5cc-perf/server/sim/ai.js
+--- a/server/sim/ai.js	2026-11-28 03:48:42.016634056 +0000
++++ b/server/sim/ai.js	2026-11-28 04:01:51.343414565 +0000
+@@ -51,8 +51,9 @@
+ export function effectiveProfile(u) {
+   const base = u.profile;
+   const sk = u.skill;
+-  const ov = sk ? sk.attackOverride() : null;
+-  const tg = sk ? sk.targetingOverride() : null;
++  if (!sk || !sk.active) return base;
++  const ov = sk.attackOverride();
++  const tg = sk.targetingOverride();
+   if (!ov && !tg) return base;
+   const p = { ...base };   // (spread: the same own enumerable copy as Object.assign({}, base), on V8's object-clone fast path)
+   p.isSkill = true;
+@@ -90,20 +91,22 @@
+ }
+ 
+ export function updateAlly(b, u, dt) {
+-  if (u.atkCd > 0 && u.canAct) u.atkCd = attackCountdown(u.atkCd, dt);
+-  if (u.blocking.length) enforceBlockCapacity(b, u);
+-  if (!u.canAct || !u.profile) return;
++  let us = (!u._dirty && u._s) ? u._s : u.s;
++  const canAct0 = u.alive && u.deployed && !u.hidden && !us.flags.stun;
++  if (u.atkCd > 0 && canAct0) u.atkCd = attackCountdown(u.atkCd, dt);
++  if (u.blocking.length) {
++    enforceBlockCapacity(b, u);
++    if (u._dirty) us = u.s;
++  }
++  if (!u.alive || !u.deployed || u.hidden || us.flags.stun || !u.profile) return;
+   // a rangeExtend change (buff added / expired) rebuilds the range — also for units that never attack (auras)
+-  if (b.rangeChanged(u)) b._refreshRange(u);
+-  // Still cooling down: nothing below runs. Checked before the profile because effectiveProfile copies it while a skill
+-  // overrides the attack — every tick of every such unit otherwise — and the checks it used to precede (noAttack,
+-  // noAttackUnlessSkill, disarm) only return too; the unit's stats are current here (canAct and rangeChanged read them).
++  if (u._rangeExtend !== undefined && (u._rangeExtend !== us.rangeExtend || u._baseExtend !== us.baseRangeExtend)) b._refreshRange(u);
+   if (u.atkCd > 0) return;
+   const sk = u.skill;
+   let prof = effectiveProfile(u);
+   if (prof.noAttack) return;
+   if (prof.noAttackUnlessSkill && !(sk && sk.active)) return;
+-  if (u.s.flags.disarm) return;
++  if (us.flags.disarm) return;
+   // (a 秘术师's `canAttack` is its own target rule: false = no valid target — 深靛's bound enemies, 维伊's marked ones)
+   if (prof.canAttack && !prof.canAttack(b, u)) { if (prof.storeEnergy) { u.trait.hadTarget = false; storeEnergy(b, u, prof); } return; }
+   let targets = acquireTargets(b, u, prof);
+@@ -158,20 +161,24 @@
+  * and its projectile chases (PRTS 作战机制: a shot that has started keeps its target). `rangeAoe` / `allInRange`
+  * re-select at the strike (锁定攻击范围). Heals, disarmed units and units that cannot attack are not snapshotted.
+  */
++const COMMIT_MELEE_STATE = { fortressMelee: false };
++
+ export function noteAttackCommit(b, dt) {
+   b._attackCommit = null;
+   const allies = b.allyUnits;
+   if (!allies || !allies.length) return;
++  if (!b.enemies.length && !(b._allyTargets && b._allyTargets.size)) return;
+   let map = null;
+-  const meleeState = { fortressMelee: false };
+-  for (let i = 0; i < allies.length; i++) {
++  const cdLim = dt + 1e-9;
++  for (let i = 0, n = allies.length; i < n; i++) {
+     const u = allies[i];
+-    if (!u.alive || !u.deployed || !u.canAct || !u.profile) continue;
+-    if (u.s.flags.disarm) continue;
+-    if (u.atkCd > dt + 1e-9) continue;
++    if (u.atkCd > cdLim) continue;
++    if (!u.alive || !u.deployed || u.hidden || !u.profile) continue;
+     // ready since an earlier tick and its last search (after that tick's enemy moves, the positions seen now) found
+     // nobody: nothing to keep, and no second search per idle ally per tick
+     if (u.atkCd <= 0 && u.trait && u.trait.hadTarget === false) continue;
++    const f = ((!u._dirty && u._s) ? u._s : u.s).flags;
++    if (f.stun || f.disarm) continue;
+     const prof = effectiveProfile(u);
+     if (prof.noAttack || (prof.noAttackUnlessSkill && !(u.skill && u.skill.active))) continue;
+     if (prof.heal && prof.dmgType === 'heal') continue;
+@@ -180,9 +187,12 @@
+     // The fortress melee/ranged switch is a per-search answer, not profile state: `acquireTargets` reports it in this
+     // scratch object instead of writing `_fortressMelee` on the live profile (a hook that runs during the search must
+     // never see it). Reused across calls — one object per battle, no copy per ally per tick.
+-    const targets = acquireTargets(b, u, prof, meleeState);
++    COMMIT_MELEE_STATE.fortressMelee = false;
++    const targets = acquireTargets(b, u, prof, COMMIT_MELEE_STATE);
+     if (!targets.length) continue;
+-    (map ??= new Map()).set(u.id, targets.filter((t) => t && t.alive));
++    const alive = [];
++    for (let j = 0; j < targets.length; j++) if (targets[j] && targets[j].alive) alive.push(targets[j]);
++    (map ??= new Map()).set(u.id, alive);
+   }
+   b._attackCommit = map;
+ }
+@@ -659,63 +669,40 @@
+ export function updateEnemy(b, e, dt) {
+   const R = e.route;
+   if (!e.alive) return;
+-  // Carried (§32.14.4): pinned by the carrier, route and attacks frozen. A hidden teleport still advances its
+-  // wait legs below; a passenger must not, including a wait or a disappear/appear leg.
++  // Carried (§32.14.4): pinned by the carrier, route and attacks frozen.
+   if (e.mem.carrier) { e.moving = false; return; }
+   // hidden (teleporting) enemies only advance wait legs
+-  const stunned = e.s.flags.stun;
+-  if (stunned || e.hidden || e.s.flags.fear) b._cutAttackStand(e);
+-  // 失衡 (UNBALANCE, battle/displacement.js _unbalance): a state machine, not a status — 浮空 ends it (PRTS 术语释义 浮空
+-  // 「触发浮空时清除受到的推/拉力…无法陷入失衡」); while it lasts the enemy neither walks nor starts a normal attack
+-  if (e.s.flags.levitate && e.unbalanceUntil > b.time) e.unbalanceUntil = -Infinity;
+-  const unbalanced = b.time < e.unbalanceUntil - 1e-9;   // (the 1e-9: a float-summed end such as 35/30 s keeps its frame)
++  let ef = (e._dirty ? e.s : e._s).flags;
++  const stunned = ef.stun;
++  if (stunned || e.hidden || ef.fear) b._cutAttackStand(e);
++  if (ef.levitate && e.unbalanceUntil > b.time) e.unbalanceUntil = -Infinity;
++  const unbalanced = b.time < e.unbalanceUntil - 1e-9;
+   const prevCd = e.atkCd;
+   if (e.atkCd > 0 && !stunned && !e.hidden) e.atkCd = attackCountdown(e.atkCd, dt);
+-  // a stun / freeze / sleep / 浮空 / 失衡 — or leaving the field — takes the enemy out of its attack: a swing short of its
+-  // damage frame does not land, and the attack starts again from its wind-up afterwards (enemyAttack)
+   if (e.swing && (stunned || e.hidden || unbalanced)) { e.swing = false; e.swingTargets = null; }
+-  // true: an unblocked ranged enemy in the wind-up of its next attack with a target in range (it stands)
+   const winding = !e.hidden && !stunned && !unbalanced && enemyAttack(b, e, prevCd);
+   if (!e.alive) return;
+-  // a stun / freeze / sleep cuts the attack clip short: no stand left once it ends [ASSUMED]. 沉睡 also holds 不可阻挡
+-  // (PRTS 异常效果 SLEEPING = 无法行动+无敌+不可阻挡): a sleeper's blocker lets go — its swing was cut above; Battle.applyStatus
+-  // (battle/status.js) releases it at once, this catches a sleep added as a plain buff (`flags.sleep` makes it `stun` too,
+-  // units.js) — and it stays where it is until it wakes (DESIGN §24.9). 晕眩 / 冻结 hold no 不可阻挡 (PRTS 异常效果: the
+-  // STUN / FROZEN state machines stop the enemy's moves and attacks, not its being blocked; 术语释义 冻结 names no block):
+-  // it is still blocked by contact where it stands, like a standing enemy — an operator redeployed or deployed onto it,
+-  // another one taking it over or one whose capacity frees up blocks it, and the block lifts its 隐匿 (GitHub #232; until
+-  // 0.2.0 the check waited for the status to end). The contact rule of a moving enemy (Battle._checkBlock, which still
+-  // refuses 沉睡 / 浮空 / 恐惧 / 不可阻挡): one stunned short of its blocker is blocked once it walks into contact
++  if (e._dirty) ef = e.s.flags;
+   if (stunned && !e.hidden) {
+     e.atkStandUntil = -Infinity;
+-    if (e.blockedBy && e.s.flags.sleep) b._unblock(e);
++    if (e.blockedBy && ef.sleep) b._unblock(e);
+     b._checkBlock(e);
+     return;
+   }
+   if (e.blockedBy) {
+     const bl = e.blockedBy;
+-    // (unblockable/levitate/fear may also arrive through a plain addBuff, which does not unblock by itself; a
+-    // stunned/sleeping blocker — noBlock — lets go)
+-    const ef = e.s.flags;
+-    if (!bl.alive || !bl.deployed || bl.hidden || bl.s.flags.noBlock || bl.s.flags.sleep || ef.unblockable || ef.levitate || ef.fear) b._unblock(e);
++    const blf = (bl._dirty ? bl.s : bl._s).flags;
++    if (!bl.alive || !bl.deployed || bl.hidden || blf.noBlock || blf.sleep || ef.unblockable || ef.levitate || ef.fear) b._unblock(e);
+     else return;
+   }
+   if (!e.hidden && b._checkBlock(e)) return;
+   if (b.time < e.pauseUntil) return;
+-  // standing for an attack clip (attackStand, GitHub #58) or a 持续施法 (channel, SIM.md §移动): only the walking waits — a
+-  // checkpoint's WAIT keeps running and DISAPPEAR / APPEAR legs still happen (advanceRoute); drawn idle (the client plays the
+-  // clip, then Move again); a 恐惧 runs at once (it cannot attack). 失衡 holds the walking too — under 恐惧 / 诱导 as well
+-  // (失衡免疫 says 「失衡期间无法自主移动」; no source exempts a fear). A channel is read from its buff, not a `noMove` flag:
+-  // `noMove` would also freeze a route WAIT / a portal, the leak and a 恐惧 — a channel only holds the walking.
+-  const channeling = !!e.findBuff('ab:channel');
+-  const standing = winding || unbalanced || (channeling && !e.s.flags.fear) || (b.time < e.atkStandUntil && !e.s.flags.fear);
+-  if (e.s.flags.noMove) { e.moving = false; return; }   // standing (a 重生, a form change): drawn idle, not walking
+-  // 恐惧 (ba.fear "无法被阻挡并四散逃跑"; PRTS 诱发移动: 恐惧 outranks 诱导): runs to random tiles of the fan away from
+-  // its source — a self-inflicted fear flutters inside its own tile (fear.js); the route re-plans once it ends
+-  if (e.s.flags.fear && !e.hidden) { if (unbalanced) e.moving = false; else moveFeared(b, e, dt); return; }
++  const channeling = e.buffs.length > 0 && !!e.findBuff('ab:channel');
++  const standing = winding || unbalanced || (channeling && !ef.fear) || (b.time < e.atkStandUntil && !ef.fear);
++  if (ef.noMove) { e.moving = false; return; }
++  if (ef.fear && !e.hidden) { if (unbalanced) e.moving = false; else moveFeared(b, e, dt); return; }
+   if (e.mem.fearMove) endFear(e);
+-  // 诱导 (ba.attract "无法被阻挡并向目标位置移动"): walks to the attract point instead of following its route
+-  if (e.s.flags.attract) { if (standing) e.moving = false; else moveAttracted(b, e, dt); return; }
++  if (ef.attract) { if (standing) e.moving = false; else moveAttracted(b, e, dt); return; }
+   advanceRoute(b, e, dt, R, standing);
+ }
+ 
+@@ -801,7 +788,7 @@
+     // move
+     if (standing) { e.moving = false; return; }   // the walking waits for the attack clip
+     if (!R.pts || R.version !== b.grid.version) planLeg(b, e, leg);
+-    const speed = e.s.moveSpeed * MOVE_SCALE;
++    const speed = (e._dirty ? e.s : e._s).moveSpeed * MOVE_SCALE;
+     if (speed <= 0) { e.moving = false; return; }
+     let dist = speed * budget;
+     e.moving = true;
+@@ -811,7 +798,7 @@
+       if (R.ptIdx >= R.pts.length) break;
+       const p = R.pts[R.ptIdx];
+       const dx = p.x - e.x, dy = p.y - e.y;
+-      const d = hypot(dx, dy);
++      const d = dx === 0 ? Math.abs(dy) : dy === 0 ? Math.abs(dx) : hypot(dx, dy);
+       if (d <= dist) {
+         e.x = p.x; e.y = p.y;
+         dist -= d;
+@@ -950,24 +937,28 @@
+  */
+ function enemyAttack(b, e, prevCd) {
+   const def = e.def;
+-  if (e.profile && e.profile.noAttack) { e.swing = false; return false; }
+-  const dmgType = (e.profile && e.profile.dmgType) || def.dmgType;
+-  if (dmgType === 'none' || e.s.atk <= 0) { e.swing = false; return false; }
+-  // 恐惧 / 缴械 / 战栗 (被阻挡后无法进行普通攻击): no normal attack, and the one swung is interrupted
+-  if (e.s.flags.fear || e.s.flags.disarm || (e.s.flags.tremble && e.blockedBy)) { e.swing = false; e.swingTargets = null; return false; }
++  const eprof = e.profile;
++  if (eprof && eprof.noAttack) { e.swing = false; return false; }
++  const dmgType = (eprof && eprof.dmgType) || def.dmgType;
++  const es = e._dirty ? e.s : e._s;
++  if (dmgType === 'none' || es.atk <= 0) { e.swing = false; return false; }
++  const ef = es.flags;
++  if (ef.fear || ef.disarm || (ef.tremble && e.blockedBy)) { e.swing = false; e.swingTargets = null; return false; }
+   if (dmgType === 'heal') { if (e.atkCd <= 0) enemyHeal(b, e, e.base.rangeRadius); return false; }
+-  // applyWay MELEE enemies only ever hit their blocker, even when their data carries a rangeRadius (粉碎攻坚手 2.5,
+-  // 宿主士兵 2.5, 深池伙友卫队 1.4 … — that radius belongs to their abilities/splash, handled by content).
+-  // Content may flip it with `e.profile.melee = false`.
+-  const melee = e.profile?.melee ?? def.applyWay === 'MELEE';
++  const anim = def.attackAnim;
++  let wind = 0;
++  if (anim && anim.dur > 0) {
++    const iv = es.interval;
++    const sp = iv > 0 && iv < anim.dur ? anim.dur / iv : 1;
++    wind = (Number.isFinite(anim.hit) ? Math.min(anim.dur, Math.max(0, anim.hit)) : anim.dur / 2) / sp;
++  }
++  if (e.atkCd > wind + 1e-9) { e.swing = false; e.swingTargets = null; return false; }   // the cooldown runs
++  const melee = eprof?.melee ?? def.applyWay === 'MELEE';
+   const radius = melee ? 0 : e.base.rangeRadius;
+-  // the range circle takes an ally whose 0.25 collider touches it (PRTS 作战机制 §碰撞体积: 索敌 uses the colliders)
++  // Walking unblocked melee enemy has no attack target (avoids array alloc in attackTargets)
++  if (!e.swing && !e.blockedBy && !(radius > 0)) { e.swing = false; e.swingTargets = null; return false; }
+   const reach = radius > 0 ? radius + ALLY_COLLIDER_RADIUS : 0;
+-  // `e.profile.canTarget(ally)`: the enemy's own target rule (只攻击地面单位, 不会攻击飞行单位 …; content/enemies/*.js),
+-  // applied to the candidates before the priority sort and the target count
+-  const own = e.profile && typeof e.profile.canTarget === 'function' ? e.profile.canTarget : null;
+-  const wind = attackWindup(e);
+-  if (e.atkCd > wind + 1e-9) { e.swing = false; e.swingTargets = null; return false; }   // the cooldown runs
++  const own = eprof && typeof eprof.canTarget === 'function' ? eprof.canTarget : null;
+   // A swing locks the allies it had when it started. Losing every current target does not cut it.
+   let targets;
+   if (e.swing) {
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/attack/element.js /tmp/sp-e5cc-perf/server/sim/attack/element.js
+--- a/server/sim/attack/element.js	2026-11-28 03:48:42.016634056 +0000
++++ b/server/sim/attack/element.js	2026-11-28 04:01:51.359414520 +0000
+@@ -77,15 +77,19 @@
+ export function elementView(u, now) {
+   const e = u.elem;
+   if (!e) return null;
+-  const lock = u.s.flags.burstLock ? burstLockOf(u) : null;
+-  if (lock) {
+-    const el = lock.key.endsWith('Burst') ? lock.key.slice(0, -5) : 'burn';
+-    const dur = Number.isFinite(lock.duration) && lock.duration > 0 ? lock.duration : 0;
+-    const left = Number.isFinite(lock.timeLeft) ? Math.max(0, lock.timeLeft) : 0;
+-    return [el in e ? el : 'burn', 1, Math.round((now + left) * 100) / 100, Math.round(dur * 100) / 100];
++  const f = ((!u._dirty && u._s) ? u._s : u.s).flags;
++  if (f.burstLock) {
++    const lock = burstLockOf(u);
++    if (lock) {
++      const el = lock.key.endsWith('Burst') ? lock.key.slice(0, -5) : 'burn';
++      const dur = Number.isFinite(lock.duration) && lock.duration > 0 ? lock.duration : 0;
++      const left = Number.isFinite(lock.timeLeft) ? Math.max(0, lock.timeLeft) : 0;
++      return [el in e ? el : 'burn', 1, Math.round((now + left) * 100) / 100, Math.round(dur * 100) / 100];
++    }
+   }
++  if (e.burn === 0 && e.neural === 0 && e.necrosis === 0 && e.apoptosis === 0 && e.erosion === 0) return null;
+   let best = null, bv = 0;
+-  for (const k of ELEMENT_ORDER) { const v = e[k]; if (v > bv) { bv = v; best = k; } }
++  for (let i = 0; i < ELEMENT_ORDER.length; i++) { const k = ELEMENT_ORDER[i]; const v = e[k]; if (v > bv) { bv = v; best = k; } }
+   if (!best) return null;
+   // rounded down (1e-9: 290 / 1000 × 100 is 28.999…), kept inside 1–99 %: a sliver shows, an empty bar = a burst
+   const fill = Math.min(0.99, Math.max(0.01, Math.floor((bv / u.gaugeMax) * 100 + 1e-9) / 100));
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/blocking.js /tmp/sp-e5cc-perf/server/sim/battle/blocking.js
+--- a/server/sim/battle/blocking.js	2026-11-28 03:48:42.016634056 +0000
++++ b/server/sim/battle/blocking.js	2026-11-28 04:01:51.375414476 +0000
+@@ -25,24 +25,71 @@
+    */
+   _checkBlock(e) {
+     if (e.blockedBy || e.hidden || !e.alive) return !!e.blockedBy;
+-    const f = e.s.flags;
++    const f = ((!e._dirty && e._s) ? e._s : e.s).flags;
+     if (f.unblockable || f.levitate || f.fear || f.sleep) return false;
+-    const r0 = Math.round(e.y), c0 = Math.round(e.x);
++    const ex = e.x, ey = e.y;
++    const r0 = Math.round(ey), c0 = Math.round(ex);
+     const w = e.blockWeight ?? 1;
+     let u = null, bd = Infinity;
+     const fly = e.isFlying;
+-    for (let r = r0 - 1; r <= r0 + 1; r++) {
+-      if (r < 0 || r >= ROWS) continue;
+-      for (let c = c0 - 1; c <= c0 + 1; c++) {
+-        // A diagonal tile centre is out of reach for ordinary tile-centred blockers.
+-        if (c < 0 || c >= COLS || (!fly && r !== r0 && c !== c0)) continue;
+-        const o = this._occ[r * COLS + c];
+-        if (!o || o.mem?.lethaniaPursuit) continue;
+-        if (!this._blockerFor(o, e, w, fly)) continue;
+-        const d2 = (e.x - c) * (e.x - c) + (e.y - r) * (e.y - r);
+-        const k = fly ? 1 + (o.s.blockRadiusScale || 0) : 1;
+-        const r2 = o.kind === 'device' ? BLOCK_RADIUS_SQ.device : fly ? BLOCK_RADIUS_SQ.fly * k * k : BLOCK_RADIUS_SQ.ground;
+-        if (d2 < r2 && d2 < bd) { u = o; bd = d2; }
++    const occ = this._occ;
++    if (!fly) {
++      // Exact row-then-column scan order of the 5 orthogonal neighbours: (r0-1,c0), (r0,c0-1), (r0,c0), (r0,c0+1), (r0+1,c0)
++      // Distance check (4 float ops) runs before _blockerFor so out-of-radius neighbours skip stat/tile/capacity checks.
++      const rM = r0 - 1, rP = r0 + 1, cM = c0 - 1, cP = c0 + 1;
++      const gR2 = BLOCK_RADIUS_SQ.ground, dR2 = BLOCK_RADIUS_SQ.device;
++      if (rM >= 0 && rM < ROWS && c0 >= 0 && c0 < COLS) {
++        const o = occ[rM * COLS + c0];
++        if (o && !o.mem?.lethaniaPursuit) {
++          const d2 = (ex - c0) * (ex - c0) + (ey - rM) * (ey - rM);
++          if (d2 < (o.kind === 'device' ? dR2 : gR2) && d2 < bd && this._blockerFor(o, e, w, false)) { u = o; bd = d2; }
++        }
++      }
++      if (r0 >= 0 && r0 < ROWS) {
++        const rowOff = r0 * COLS;
++        if (cM >= 0 && cM < COLS) {
++          const o = occ[rowOff + cM];
++          if (o && !o.mem?.lethaniaPursuit) {
++            const d2 = (ex - cM) * (ex - cM) + (ey - r0) * (ey - r0);
++            if (d2 < (o.kind === 'device' ? dR2 : gR2) && d2 < bd && this._blockerFor(o, e, w, false)) { u = o; bd = d2; }
++          }
++        }
++        if (c0 >= 0 && c0 < COLS) {
++          const o = occ[rowOff + c0];
++          if (o && !o.mem?.lethaniaPursuit) {
++            const d2 = (ex - c0) * (ex - c0) + (ey - r0) * (ey - r0);
++            if (d2 < (o.kind === 'device' ? dR2 : gR2) && d2 < bd && this._blockerFor(o, e, w, false)) { u = o; bd = d2; }
++          }
++        }
++        if (cP >= 0 && cP < COLS) {
++          const o = occ[rowOff + cP];
++          if (o && !o.mem?.lethaniaPursuit) {
++            const d2 = (ex - cP) * (ex - cP) + (ey - r0) * (ey - r0);
++            if (d2 < (o.kind === 'device' ? dR2 : gR2) && d2 < bd && this._blockerFor(o, e, w, false)) { u = o; bd = d2; }
++          }
++        }
++      }
++      if (rP >= 0 && rP < ROWS && c0 >= 0 && c0 < COLS) {
++        const o = occ[rP * COLS + c0];
++        if (o && !o.mem?.lethaniaPursuit) {
++          const d2 = (ex - c0) * (ex - c0) + (ey - rP) * (ey - rP);
++          if (d2 < (o.kind === 'device' ? dR2 : gR2) && d2 < bd && this._blockerFor(o, e, w, false)) { u = o; bd = d2; }
++        }
++      }
++    } else {
++      for (let r = r0 - 1; r <= r0 + 1; r++) {
++        if (r < 0 || r >= ROWS) continue;
++        const rowOff = r * COLS;
++        for (let c = c0 - 1; c <= c0 + 1; c++) {
++          if (c < 0 || c >= COLS) continue;
++          const o = occ[rowOff + c];
++          if (!o || o.mem?.lethaniaPursuit) continue;
++          if (!this._blockerFor(o, e, w, true)) continue;
++          const d2 = (ex - c) * (ex - c) + (ey - r) * (ey - r);
++          const k = 1 + (o.s.blockRadiusScale || 0);
++          const r2 = o.kind === 'device' ? BLOCK_RADIUS_SQ.device : BLOCK_RADIUS_SQ.fly * k * k;
++          if (d2 < r2 && d2 < bd) { u = o; bd = d2; }
++        }
+       }
+     }
+     // Continuous Leithania pursuers do not occupy `_occ`; scan their entity list by actual coordinates so multiple
+@@ -94,12 +141,14 @@
+     // flag `noNewBlock`: a unit that takes no new enemy by contact — it blocks only those content hands it (酒神's 迷狂牢笼,
+     // PRTS "只在生成/刷新时判定阻挡新的敌人"); the blocks it holds go on as usual
+     if (!u.alive || !u.deployed || u.hidden) return false;
+-    const us = u.s;
++    const us = (!u._dirty && u._s) ? u._s : u.s;
+     if (us.flags.noBlock || us.flags.sleep || us.flags.noNewBlock) return false;
+     if (fly && !(us.flags.blockFly || (u.profile && u.profile.blockFly))) return false;
+-    // ground enemies: only a ground unit that has not taken off (起飞 "不阻挡地面敌人": flag `liftoff`), standing on a tile
+-    // ground units can pass (not a fenced 围墙 / 围栏 tile)
+-    if (!fly && (!u.ground || us.flags.liftoff || this.grid.tile(u.tileR, u.tileC).pass !== 'ALL')) return false;
++    if (!fly) {
++      if (!u.ground || us.flags.liftoff) return false;
++      const tr = u.tileR, tc = u.tileC;
++      if (tr < 0 || tr >= ROWS || tc < 0 || tc >= COLS || this.grid.tiles[tr * COLS + tc].pass !== 'ALL') return false;
++    }
+     const cap = us.blockCnt;
+     if (cap <= 0) return false;
+     let used = 0;
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/events.js /tmp/sp-e5cc-perf/server/sim/battle/events.js
+--- a/server/sim/battle/events.js	2026-11-28 03:48:42.016634056 +0000
++++ b/server/sim/battle/events.js	2026-11-28 04:01:51.390414433 +0000
+@@ -11,6 +11,7 @@
+ 
+ export class BattleEvents {
+   fx(kind, params = {}) {
++    if (!this.recordEvents) return;
+     const { x = 0, y = 0, ...extra } = params || {};
+     this._ev(['fx', kind, Math.round(x * 100) / 100, Math.round(y * 100) / 100, extra]);
+   }
+@@ -40,11 +41,14 @@
+    */
+   _emitRateChanges() {
+     if (!this.recordEvents) return;
+-    for (const u of this.units) {
++    const units = this._tickUnits;
++    for (let i = 0, n = units.length; i < n; i++) {
++      const u = units[i];
+       if (!u._rateDirty) continue;
+       u._rateDirty = false;
+       if (!u.alive || !u.deployed) continue;
+-      const iv = Number(u.s && u.s.interval);
++      const us = (!u._dirty && u._s) ? u._s : u.s;
++      const iv = Number(us && us.interval);
+       if (!(iv > 0)) continue;
+       const r = Math.round(iv * 1000) / 1000;
+       // unitInfo seeds the birth value; the first changed value must reach the client too.
+@@ -134,45 +138,54 @@
+     if (down) snap.down = down;
+     let elem = null, ammo = null, wolves = null, neg = null, motes = null, energy = null, stand = null, standCut = null, face = null;
+     let listed = null;   // the ids in snap.units, built for the first enemy with a cut to report
+-    for (const u of this.units) {
++    const allUnits = this.units;
++    for (let ui = 0, un = allUnits.length; ui < un; ui++) {
++      const u = allUnits[ui];
+       if (u.side === 'enemy' && u.atkStandCutAt >= 0) {
+         const cutAt = Math.round(u.atkStandCutAt * 1000) / 1000;
+         if (cutAt <= snap.t && (listed || (listed = new Set(snap.units.map((x) => x[0])))).has(u.id)) (standCut || (standCut = [])).push([u.id, cutAt]);
+       }
+       if (!u.alive || !u.deployed || u.hidden) continue;
+       if (u.mem.publishFacing) (face || (face = [])).push([u.id, u.facing]);
+-      const until = Math.round(u.atkStandUntil * 1000) / 1000;
+-      if (u.side === 'enemy' && !u.s.flags.fear && !u.s.flags.stun && Number.isFinite(until) && until > snap.t) {
+-        (stand || (stand = [])).push([u.id, until]);
++      if (u.side === 'enemy' && u.atkStandUntil > this.time) {
++        const f = ((!u._dirty && u._s) ? u._s : u.s).flags;
++        const until = Math.round(u.atkStandUntil * 1000) / 1000;
++        if (!f.fear && !f.stun && Number.isFinite(until) && until > snap.t) {
++          (stand || (stand = [])).push([u.id, until]);
++        }
+       }
+-      const timers = bondTimerView(u, this.time);
+-      if (timers.length) (snap.bondTimers || (snap.bondTimers = [])).push([u.id, timers]);
+       const v = elementView(u, this.time);
+       if (v) (elem || (elem = [])).push([u.id, v[0], v[1], v[2], v[3]]);
+-      const am = ammoView(u);
+-      if (am) (ammo || (ammo = [])).push([u.id, am[0], am[1]]);
+-      const od = overdriveView(u);
+-      if (od !== null) (snap.overdrive || (snap.overdrive = [])).push([u.id, od]);
+-      const mg = magazineView(u);
+-      if (mg) (snap.mag || (snap.mag = [])).push([u.id, mg[0], mg[1]]);
+-      const wv = wolfView(u);
+-      if (wv) (wolves || (wolves = [])).push([u.id, wv[0], wv[1]]);
++      if (u.side === 'ally') {
++        const timers = bondTimerView(u, this.time);
++        if (timers.length) (snap.bondTimers || (snap.bondTimers = [])).push([u.id, timers]);
++        const am = ammoView(u);
++        if (am) (ammo || (ammo = [])).push([u.id, am[0], am[1]]);
++        const od = overdriveView(u);
++        if (od !== null) (snap.overdrive || (snap.overdrive = [])).push([u.id, od]);
++        const mg = magazineView(u);
++        if (mg) (snap.mag || (snap.mag = [])).push([u.id, mg[0], mg[1]]);
++        const wv = wolfView(u);
++        if (wv) (wolves || (wolves = [])).push([u.id, wv[0], wv[1]]);
++        const purse = coinView(u);
++        if (purse) (snap.coins || (snap.coins = [])).push([u.id, ...purse]);
++        const en = mysticView(u);
++        if (en) (energy || (energy = [])).push([u.id, en[0], en[1]]);
++        const fv = feverView(u);
++        if (fv) (snap.fever || (snap.fever = [])).push([u.id, fv[0], fv[1]]);
++        const ch = chargeView(u);
++        if (ch) (snap.charges || (snap.charges = [])).push([u.id, ch[0], ch[1]]);
++      }
+       const ng = negView(u);
+       if (ng) (neg || (neg = [])).push([u.id, ng]);
+       const mo = moteView(u);
+       if (mo) (motes || (motes = [])).push([u.id, mo[0], mo[1]]);
+-      const purse = coinView(u);
+-      if (purse) (snap.coins || (snap.coins = [])).push([u.id, ...purse]);
+-      const en = mysticView(u);
+-      if (en) (energy || (energy = [])).push([u.id, en[0], en[1]]);
+-      const ly = layerView(u);
+-      if (ly) (snap.layers || (snap.layers = [])).push([u.id, ly]);
+-      const fv = feverView(u);
+-      if (fv) (snap.fever || (snap.fever = [])).push([u.id, fv[0], fv[1]]);
+-      const ch = chargeView(u);
+-    if (motes) snap.motes = motes;
+-      if (ch) (snap.charges || (snap.charges = [])).push([u.id, ch[0], ch[1]]);
++      if (u.buffs.length) {
++        const ly = layerView(u);
++        if (ly) (snap.layers || (snap.layers = [])).push([u.id, ly]);
++      }
+     }
++    if (motes) snap.motes = motes;
+     if (elem) snap.elem = elem;
+     if (ammo) snap.ammo = ammo;
+     if (wolves) snap.wolves = wolves;
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/hooks.js /tmp/sp-e5cc-perf/server/sim/battle/hooks.js
+--- a/server/sim/battle/hooks.js	2026-11-28 03:48:42.017634053 +0000
++++ b/server/sim/battle/hooks.js	2026-11-28 04:01:51.404414394 +0000
+@@ -64,23 +64,45 @@
+       return ctx;
+     }
+     const d = this._emitDepth++;
++    const n = list.length;
++    this._frameCtx[d] = ctx;
++    if (n === 1) {
++      const h = list[0];
++      if (!h.removed) {
++        this._frameName[d] = name;
++        this._frameOwner[d] = h.owner;
++        try { h.fn(ctx, this); } catch (e) { this._handlerError(`hook:${name}`, h.owner, e); }
++        if (h.once) this.off(h);
++      }
++      this._emitDepth--;
++      return ctx;
++    }
+     // The hooks are iterated over a snapshot (a handler may add / remove hooks): one buffer per nesting level, reused
+     // across emits — this runs several times a tick, so a fresh `slice()` per call was pure garbage. The buffer is empty
+     // between emits; it is filled by appending and emptied with pop — writing `arr.length` (to size it, then to empty
+     // it) cost more than the copy itself, a runtime call in V8 each time (profiled 2026-11-11).
+     const arr = (this._emitBufs ?? (this._emitBufs = []))[d] ?? (this._emitBufs[d] = []);
+-    const n = list.length;
+     for (let i = 0; i < n; i++) arr[i] = list[i];
+-    this._frameCtx[d] = ctx;
+     try {
+-      for (let i = 0; i < n; i++) {
+-        const h = arr[i];
+-        if (h.removed) continue;
+-        this._frameName[d] = name;
+-        this._frameOwner[d] = h.owner;
+-        try { h.fn(ctx, this); } catch (e) { this._handlerError(`hook:${name}`, h.owner, e); }
+-        if (h.once) this.off(h);
+-        if (ctx && ctx.stopPropagation) break;
++      let i = 0;
++      while (i < n) {
++        try {
++          for (; i < n; i++) {
++            const h = arr[i];
++            if (h.removed) continue;
++            this._frameName[d] = name;
++            this._frameOwner[d] = h.owner;
++            h.fn(ctx, this);
++            if (h.once) this.off(h);
++            if (ctx && ctx.stopPropagation) { i = n; break; }
++          }
++        } catch (e) {
++          const h = arr[i];
++          this._handlerError(`hook:${name}`, h ? h.owner : null, e);
++          if (h && h.once) this.off(h);
++          if (ctx && ctx.stopPropagation) break;
++          i++;
++        }
+       }
+     } finally {
+       this._emitDepth--;
+@@ -161,13 +183,13 @@
+           let n = 0;
+           while (s.due <= now && !s.cancelled && n++ < 8) { // loop-cap: battle.every at most 8 per tick
+             s.count++;
+-            this._safe(() => s.fn(this, s), 'every', s.owner);
++            this._safeCall2(s.fn, this, s, 'every', s.owner);
+             s.due += s.interval;
+           }
+           if (s.due <= now) s.due = this.time + s.interval;
+         } else {
+           s.cancelled = true;
+-          this._safe(() => s.fn(this, s), 'after', s.owner);
++          this._safeCall2(s.fn, this, s, 'after', s.owner);
+         }
+       }
+       this._compactDue();
+@@ -202,6 +224,30 @@
+     try { return fn(); } catch (e) { this._handlerError(label, owner, e); return undefined; } finally { this._emitDepth--; }
+   }
+ 
++  _safeCall1(fn, a1, label, owner = null) {
++    if (this._emitDepth >= MAX_HOOK_DEPTH) {
++      this._handlerError(`hookDepth:${label}`, owner, new Error(`callback nesting deeper than ${MAX_HOOK_DEPTH}; skipped — ${this._chain(label)}`));
++      return undefined;
++    }
++    const d = this._emitDepth++;
++    this._frameName[d] = label;
++    this._frameOwner[d] = owner;
++    this._frameCtx[d] = null;
++    try { return fn(a1); } catch (e) { this._handlerError(label, owner, e); return undefined; } finally { this._emitDepth--; }
++  }
++
++  _safeCall2(fn, a1, a2, label, owner = null) {
++    if (this._emitDepth >= MAX_HOOK_DEPTH) {
++      this._handlerError(`hookDepth:${label}`, owner, new Error(`callback nesting deeper than ${MAX_HOOK_DEPTH}; skipped — ${this._chain(label)}`));
++      return undefined;
++    }
++    const d = this._emitDepth++;
++    this._frameName[d] = label;
++    this._frameOwner[d] = owner;
++    this._frameCtx[d] = null;
++    try { return fn(a1, a2); } catch (e) { this._handlerError(label, owner, e); return undefined; } finally { this._emitDepth--; }
++  }
++
+   _handlerError(label, owner, e, internal = false) {
+     this.errorCount++;
+     const who = owner && owner.defId ? owner.defId : (owner && owner.name) || '';
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/lifecycle.js /tmp/sp-e5cc-perf/server/sim/battle/lifecycle.js
+--- a/server/sim/battle/lifecycle.js	2026-11-28 03:48:42.017634053 +0000
++++ b/server/sim/battle/lifecycle.js	2026-11-28 04:01:51.420414349 +0000
+@@ -6,6 +6,11 @@
+ import { FORCED_EXIT, MAX_BATTLE_TIME } from '../constants.js';
+ import { noteAttackCommit, updateAlly, updateEnemy } from '../ai.js';
+ 
++const STEP_PHASE_NAMES = Object.freeze([
++  'start', 'scheduled', 'spawns', 'dp', 'buffs', 'attackCommit', 'enemies',
++  'enemyIndex', 'allies', 'rate', 'projectiles', 'redeploy', 'boss', 'tickHook', 'endCheck',
++]);
++
+ export class BattleLifecycle {
+   start() {
+     if (this.started) return;
+@@ -76,55 +81,7 @@
+     // current phase: the remaining phases are skipped and the result is built once, so nothing mutates it later.
+     this._stepping = true;
+     try {
+-      if (!this.started) this._phase('start', () => this.start());
+-      const dt = this.dt;
+-      this._phase('scheduled', () => this._runScheduled());
+-      this._phase('spawns', () => this._processSpawns());
+-      this._phase('dp', () => {
+-        for (const ps of this.players) ps.dp = Math.min(this.flags.dpMax, ps.dp + this.flags.dpPerSec * dt);
+-      });
+-      this._phase('buffs', () => this._tickBuffs(dt));
+-      // Allies whose attack comes off cooldown this tick keep the target they have now, before enemies move.
+-      this._phase('attackCommit', () => noteAttackCommit(this, dt));
+-      this._phase('enemies', () => {
+-        // enemies spawned by hooks during this loop start moving next tick (a leak hook that spawns an enemy which
+-        // leaks at once would otherwise loop forever inside a single tick)
+-        const list = this.enemies;
+-        for (let i = 0, n = list.length; i < n && !this._endReq; i++) {
+-          const e = list[i];
+-          if (!e.alive) continue;
+-          try { updateEnemy(this, e, dt); } catch (err) { this._internalError('updateEnemy', err); }
+-          this._clampPos(e);
+-        }
+-      });
+-      this._compactEnemies();
+-      this._phase('enemyIndex', () => this._buildEnemyIndex());
+-      this._phase('allies', () => {
+-        const list = this.allyUnits;
+-        for (let i = 0; i < list.length && !this._endReq; i++) {
+-          const u = list[i];
+-          if (!u.alive || !u.deployed) continue;
+-          try {
+-            if (u.skill) u.skill.tick(dt);
+-            if (u.alive && u.kind !== 'device') updateAlly(this, u, dt);
+-          } catch (err) { this._internalError('updateAlly', err); }
+-        }
+-      });
+-      // Emitted AFTER the skill tick and the allies' attacks: a skill that starts (or ends) this tick has already changed
+-      // `s.interval`, so the value the client gets is the one the current swing runs on. (The snapshot carries the same
+-      // number, and the view adopts that too - see render/units.js sync - so the event is a fast path, not the only one.)
+-      this._phase('rate', () => this._emitRateChanges());
+-      this._phase('projectiles', () => this.projectiles.update(dt));
+-      this._phase('redeploy', () => this._checkRedeploys());
+-      this._phase('boss', () => this._bossSync());
+-      if (this._hooks.tick) this._phase('tickHook', () => this.emit('tick', { dt }));
+-      this._compactEnemies();
+-      if (this._toRelease.length) this._releaseRemoved();
+-      if (!this._endReq && !this.finished) {
+-        this.tickCount++;
+-        this.time = this.tickCount * dt; // no floating drift over long battles
+-        this._phase('endCheck', () => this._checkEnd());
+-      }
++      this._stepPhases();
+     } finally {
+       this._stepping = false;
+     }
+@@ -134,6 +91,133 @@
+     }
+   }
+ 
++  /** Fast-path phase runner: keeps try/catch outside inner per-unit loops while preserving exact per-phase / per-unit error recovery. */
++  _stepPhases() {
++    const dt = this.dt;
++    let phase = 0;
++    while (phase < 15) { // loop-cap: 15 fixed tick phases
++      try {
++        if (phase === 0) {
++          if (!this.started && !this.finished && !this._endReq) this.start();
++          phase = 1;
++        }
++        if (phase === 1) {
++          if (this._sched.length && !this.finished && !this._endReq) this._runScheduled();
++          phase = 2;
++        }
++        if (phase === 2) {
++          if (this._pending.length && !this.finished && !this._endReq) this._processSpawns();
++          phase = 3;
++        }
++        if (phase === 3) {
++          if (!this.finished && !this._endReq) {
++            const players = this.players, dpMax = this.flags.dpMax, dpGain = this.flags.dpPerSec * dt;
++            for (let i = 0; i < players.length; i++) {
++              const ps = players[i];
++              const next = ps.dp + dpGain;
++              ps.dp = next < dpMax ? next : dpMax;
++            }
++          }
++          phase = 4;
++        }
++        if (phase === 4) {
++          if (!this.finished && !this._endReq) this._tickBuffs(dt);
++          phase = 5;
++        }
++        if (phase === 5) {
++          // Allies whose attack comes off cooldown this tick keep the target they have now, before enemies move.
++          if (!this.finished && !this._endReq) noteAttackCommit(this, dt);
++          phase = 6;
++        }
++        if (phase === 6) {
++          if (this.enemies.length && !this.finished && !this._endReq) {
++            const list = this.enemies;
++            const n = list.length;
++            let i = 0;
++            while (i < n && !this._endReq) {
++              try {
++                for (; i < n && !this._endReq; i++) {
++                  const e = list[i];
++                  if (!e.alive) continue;
++                  updateEnemy(this, e, dt);
++                  this._clampPos(e);
++                }
++              } catch (err) {
++                this._internalError('updateEnemy', err);
++                const e = list[i];
++                if (e && e.alive) this._clampPos(e);
++                i++;
++              }
++            }
++          }
++          phase = 7;
++        }
++        if (phase === 7) {
++          if (this._enemiesDirty) this._compactEnemies();
++          if (!this.finished && !this._endReq) this._buildEnemyIndex();
++          phase = 8;
++        }
++        if (phase === 8) {
++          if (!this.finished && !this._endReq) {
++            const list = this.allyUnits;
++            let i = 0;
++            while (i < list.length && !this._endReq) {
++              try {
++                for (; i < list.length && !this._endReq; i++) {
++                  const u = list[i];
++                  if (!u.alive || !u.deployed) continue;
++                  if (u.skill) u.skill.tick(dt);
++                  if (u.alive && u.kind !== 'device') updateAlly(this, u, dt);
++                }
++              } catch (err) {
++                this._internalError('updateAlly', err);
++                i++;
++              }
++            }
++          }
++          phase = 9;
++        }
++        if (phase === 9) {
++          if (this.recordEvents && !this.finished && !this._endReq) this._emitRateChanges();
++          phase = 10;
++        }
++        if (phase === 10) {
++          if (this.projectiles.list.length && !this.finished && !this._endReq) this.projectiles.update(dt);
++          phase = 11;
++        }
++        if (phase === 11) {
++          if (!this.finished && !this._endReq) this._checkRedeploys();
++          phase = 12;
++        }
++        if (phase === 12) {
++          if (this.sharedBoss && !this.finished && !this._endReq) this._bossSync();
++          phase = 13;
++        }
++        if (phase === 13) {
++          if (this._hooks.tick && !this.finished && !this._endReq) {
++            const tc = this._tickCtx ?? (this._tickCtx = { dt: 0, stopPropagation: false });
++            tc.dt = dt; tc.stopPropagation = false;
++            this.emit('tick', tc);
++          }
++          phase = 14;
++        }
++        if (phase === 14) {
++          if (this._enemiesDirty) this._compactEnemies();
++          if (this._toRelease.length) this._releaseRemoved();
++          if (!this._endReq && !this.finished) {
++            this.tickCount++;
++            this.time = this.tickCount * dt; // no floating drift over long battles
++            this._checkEnd();
++          }
++          phase = 15;
++        }
++      } catch (e) {
++        this._internalError(STEP_PHASE_NAMES[phase] || 'step', e);
++        phase++;
++      }
++    }
++  }
++
+   /** Last-resort finish when building the normal result threw (never throws itself). */
+   _hardFinish(reason) {
+     if (this.finished) return;
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/players.js /tmp/sp-e5cc-perf/server/sim/battle/players.js
+--- a/server/sim/battle/players.js	2026-11-28 03:48:42.017634053 +0000
++++ b/server/sim/battle/players.js	2026-11-28 04:01:51.435414307 +0000
+@@ -214,6 +214,7 @@
+     u.rangeGrid = def.rangeGrid;
+     u.player = ps;
+     this.units.push(u);
++    this._tickUnits.push(u);
+     this.allyUnits.push(u);
+     if (ps) ps.units.push(u);
+     return u;
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/queries.js /tmp/sp-e5cc-perf/server/sim/battle/queries.js
+--- a/server/sim/battle/queries.js	2026-11-28 03:48:42.017634053 +0000
++++ b/server/sim/battle/queries.js	2026-11-28 04:01:51.450414265 +0000
+@@ -23,12 +23,15 @@
+     while (ebUsed.length) { const b = eb[ebUsed.pop()]; while (b.length) b.pop(); } // loop-cap: ebUsed / bucket length
+     while (etUsed.length) { const b = et[etUsed.pop()]; while (b.length) b.pop(); } // loop-cap: etUsed / bucket length
+     const rho = ENEMY_COLLIDER_RADIUS, rho2 = rho * rho;
+-    for (const e of this.enemies) {
++    const enemies = this.enemies;
++    for (let ei = 0, en = enemies.length; ei < en; ei++) {
++      const e = enemies[ei];
+       if (!e.alive || e.hidden) continue;
+       if (e.hitArea) {
+         const keys = bodyKeys(e);
+         e._ebMulti = keys.length > 1;
+-        for (const k of keys) {
++        for (let ki = 0; ki < keys.length; ki++) {
++          const k = keys[ki];
+           if (!eb[k].length) ebUsed.push(k);
+           eb[k].push(e);
+           if (!et[k].length) etUsed.push(k);
+@@ -68,15 +71,17 @@
+     if (attacker && attacker.profile && attacker.profile.rangeTiles) return this.enemiesOnTiles(keys, attacker, profile);
+     const out = [];
+     if (!keys) return out;
+-    let seen = null;   // the enemies listed on more than one tile (`_ebMulti`) already looked at in this call
+-    for (let i = 0; i < keys.length; i++) {
+-      const b = this._eb[keys[i]];
++    const eb = this._eb;
++    let stamp = 0; // lazily bumped only when an _ebMulti enemy is encountered (zero Set alloc)
++    for (let i = 0, kn = keys.length; i < kn; i++) {
++      const b = eb[keys[i]];
+       if (!b || !b.length) continue;
+-      for (const e of b) {
++      for (let j = 0, bn = b.length; j < bn; j++) {
++        const e = b[j];
+         if (e._ebMulti) {
+-          if (seen === null) seen = new Set();
+-          else if (seen.has(e)) continue;
+-          seen.add(e);
++          if (stamp === 0) stamp = (this._qStamp = (this._qStamp || 0) + 1);
++          else if (e._qSeen === stamp) continue;
++          e._qSeen = stamp;
+         }
+         if (e.alive && canTargetEnemy(attacker, e, profile)) out.push(e);
+       }
+@@ -169,15 +174,19 @@
+     if (!keys) return out;
+     const set = keys instanceof Set ? keys : (healer && healer.rangeKeys === keys && healer.rangeKeySet ? healer.rangeKeySet : new Set(keys));
+     const through = healer && healer.profile && typeof healer.profile.healThrough === 'function' ? healer.profile.healThrough : null;
+-    for (const a of this.allyUnits) {
++    const allies = this.allyUnits;
++    for (let i = 0, n = allies.length; i < n; i++) {
++      const a = allies[i];
+       if (!a.alive || !a.deployed || a.hidden || a.kind === 'device') continue;
++      const as = a._dirty ? a.s : a._s;
++      const injured = a.hp < as.maxHp - 1e-6;
++      const elem = !injured && includeElement && (a.elem.burn + a.elem.neural + a.elem.necrosis + a.elem.apoptosis + a.elem.erosion) > 0;
++      if (!injured && !elem) continue;
+       if (!set.has(a.tileR * COLS + a.tileC)) continue;
+-      if (a !== healer && ((a.s.flags.noHeal && !(through && through(healer, a))) || (a.profile && a.profile.noHeal))) continue;
+-      const injured = a.hp < a.s.maxHp - 1e-6;
+-      const elem = includeElement && (a.elem.burn + a.elem.neural + a.elem.necrosis + a.elem.apoptosis + a.elem.erosion) > 0;
+-      if (injured || elem) out.push(a);
++      if (a !== healer && ((as.flags.noHeal && !(through && through(healer, a))) || (a.profile && a.profile.noHeal))) continue;
++      out.push(a);
+     }
+-    out.sort((a, b) => a.hpRatio - b.hpRatio || a.deploySeq - b.deploySeq);
++    if (out.length > 1) out.sort((a, b) => a.hpRatio - b.hpRatio || a.deploySeq - b.deploySeq);
+     return out;
+   }
+ 
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/spawns.js /tmp/sp-e5cc-perf/server/sim/battle/spawns.js
+--- a/server/sim/battle/spawns.js	2026-11-28 03:48:42.017634053 +0000
++++ b/server/sim/battle/spawns.js	2026-11-28 04:01:51.465414222 +0000
+@@ -178,6 +178,7 @@
+     }
+     e.hp = e.bossPool ? e.hp : e.s.maxHp;
+     this.units.push(e);
++    this._tickUnits.push(e);
+     this.enemies.push(e);
+     this._ev(['spawn', unitInfo(e)]);
+     if (this._hooks.deploy) this.emit('deploy', { unit: e, initial: false });
+@@ -222,7 +223,17 @@
+ 
+   _compactEnemies() {
+     if (!this._enemiesDirty) return;
+-    this.enemies = this.enemies.filter((e) => e.alive);
++    const enemies = this.enemies;
++    let w = 0;
++    for (let i = 0; i < enemies.length; i++) if (enemies[i].alive) enemies[w++] = enemies[i];
++    while (enemies.length > w) enemies.pop();
++    const tu = this._tickUnits;
++    let tw = 0;
++    for (let i = 0; i < tu.length; i++) {
++      const u = tu[i];
++      if (u.side !== 'enemy' || u.alive) tu[tw++] = u;
++    }
++    while (tu.length > tw) tu.pop();
+     this._enemiesDirty = false;
+   }
+ }
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/battle/status.js /tmp/sp-e5cc-perf/server/sim/battle/status.js
+--- a/server/sim/battle/status.js	2026-11-28 03:48:42.017634053 +0000
++++ b/server/sim/battle/status.js	2026-11-28 04:01:51.480414180 +0000
+@@ -54,21 +54,41 @@
+     }
+     list.push(buff);
+     unit.markDirty();
+-    if (buff.visible || buff.status) {
++    if (this.recordEvents && (buff.visible || buff.status)) {
+       const key = buff.status ?? buff.key;
+-      if (list.filter((x) => (x.status ?? x.key) === key).length === 1) this._ev(['status', unit.id, key, 1]);
++      let cnt = 0;
++      for (let i = 0; i < list.length; i++) if ((list[i].status ?? list[i].key) === key) cnt++;
++      if (cnt === 1) this._ev(['status', unit.id, key, 1]);
+     }
+     return buff;
+   }
+ 
+   removeBuff(unit, keyOrBuff) {
+     if (!unit) return 0;
++    const list = unit.buffs;
++    const len = list.length;
++    if (!len) return 0;
++    // Fast path for 0 or 1 matching buff (avoids filter + reverse allocation in the common case).
++    let matchIdx = -1, multi = false;
++    for (let i = len - 1; i >= 0; i--) {
++      const b = list[i];
++      if (b === keyOrBuff || b.key === keyOrBuff) {
++        if (matchIdx < 0) matchIdx = i;
++        else { multi = true; break; }
++      }
++    }
++    if (matchIdx < 0) return 0;
++    if (!multi) { this._removeBuffAt(unit, matchIdx, true); return 1; }
+     // [ASSUMED] API contract (DESIGN §35.5): snapshot reverse-order matches; buffs added by callbacks wait.
+     // onRemove can synchronously remove another buff, so locate each survivor in the current list.
+-    const matches = unit.buffs.filter((b) => b === keyOrBuff || b.key === keyOrBuff).reverse();
++    const matches = [];
++    for (let i = len - 1; i >= 0; i--) {
++      const b = list[i];
++      if (b === keyOrBuff || b.key === keyOrBuff) matches.push(b);
++    }
+     let n = 0;
+-    for (const b of matches) {
+-      const i = unit.buffs.indexOf(b);
++    for (let j = 0; j < matches.length; j++) {
++      const i = unit.buffs.indexOf(matches[j]);
+       if (i >= 0) { this._removeBuffAt(unit, i, true); n++; }
+     }
+     return n;
+@@ -79,15 +99,18 @@
+     if (!b) return;
+     unit.buffs.splice(i, 1);
+     unit.markDirty();
+-    if ((b.visible || b.status)) {
++    if (this.recordEvents && (b.visible || b.status)) {
+       const key = b.status ?? b.key;
+-      if (!unit.buffs.some((x) => (x.status ?? x.key) === key)) this._ev(['status', unit.id, key, 0]);
++      const list = unit.buffs;
++      let any = false;
++      for (let j = 0; j < list.length; j++) if ((list[j].status ?? list[j].key) === key) { any = true; break; }
++      if (!any) this._ev(['status', unit.id, key, 0]);
+     }
+-    if (callRemove && b.onRemove) this._safe(() => b.onRemove({ battle: this, unit, buff: b }), 'buff.onRemove', unit);
++    if (callRemove && b.onRemove) this._safeCall1(b.onRemove, { battle: this, unit, buff: b }, 'buff.onRemove', unit);
+   }
+ 
+   _tickBuffs(dt) {
+-    const units = this.units;
++    const units = this._tickUnits;
+     // Snapshot of a unit's buffs (a handler may add / remove them): a buffer per nesting level, refilled per unit and
+     // emptied afterwards — `u.buffs.slice()` was an array per buffed unit per tick (a hundred a tick in a crowded wave).
+     const bufs = this._buffScratch ?? (this._buffScratch = []);
+@@ -98,33 +121,43 @@
+       for (let i = 0, n = units.length; i < n; i++) { // units created by onTick handlers start ticking next tick
+         const u = units[i];
+         if (!u.alive || u.removed) continue;
+-        if (u.buffs.length) {
+-          // the snapshot is the first `m` slots (slots past them may still hold an earlier unit's buffs: never read; a
+-          // `length` write per buffed unit per tick was a V8 runtime call — profiled 2026-11-11)
+-          const src = u.buffs;
+-          let m = 0;
+-          for (let j = 0; j < src.length; j++) arr[m++] = src[j];
+-          for (let k = 0; k < m; k++) {
+-            const b = arr[k];
+-            if (!u.alive) break;
+-            if (u.buffs.indexOf(b) < 0) continue;
+-            if (b.onTick) {
+-              if (b.interval > 0) {
+-                b._acc += dt;
+-                let n = 0;
+-                while (b._acc >= b.interval - 1e-9 && n++ < 8) { // loop-cap: at most 8 interval ticks
+-                  b._acc -= b.interval;
+-                  this._safe(() => b.onTick({ battle: this, unit: u, buff: b, dt: b.interval }), 'buff.onTick', u);
+-                }
+-              } else this._safe(() => b.onTick({ battle: this, unit: u, buff: b, dt }), 'buff.onTick', u);
+-            }
+-            if (b.timeLeft !== Infinity) {
+-              b.timeLeft -= dt;
+-              if (b.timeLeft <= 1e-9) {
+-                const i = u.buffs.indexOf(b);
+-                if (i >= 0) {
+-                  this._removeBuffAt(u, i, false);
+-                  if (b.onExpire) this._safe(() => b.onExpire({ battle: this, unit: u, buff: b }), 'buff.onExpire', u);
++        const src = u.buffs;
++        const slen = src.length;
++        if (slen) {
++          // Fast skip when all buffs are permanent passive stat buffs (no onTick, infinite duration).
++          let needTick = false;
++          for (let j = 0; j < slen; j++) {
++            const b = src[j];
++            if (b.onTick !== null || b.timeLeft !== Infinity) { needTick = true; break; }
++          }
++          if (needTick) {
++            let m = 0;
++            for (let j = 0; j < slen; j++) arr[m++] = src[j];
++            for (let k = 0; k < m; k++) {
++              const b = arr[k];
++              if (!u.alive) break;
++              // O(1) fast check before falling back to linear indexOf when buffs shifted mid-tick
++              const cur = u.buffs;
++              if (cur[k] !== b && cur.indexOf(b) < 0) continue;
++              if (b.onTick) {
++                if (b.interval > 0) {
++                  b._acc += dt;
++                  let n = 0;
++                  while (b._acc >= b.interval - 1e-9 && n++ < 8) { // loop-cap: at most 8 interval ticks
++                    b._acc -= b.interval;
++                    this._safeCall1(b.onTick, { battle: this, unit: u, buff: b, dt: b.interval }, 'buff.onTick', u);
++                  }
++                } else this._safeCall1(b.onTick, { battle: this, unit: u, buff: b, dt }, 'buff.onTick', u);
++              }
++              if (b.timeLeft !== Infinity) {
++                b.timeLeft -= dt;
++                if (b.timeLeft <= 1e-9) {
++                  const cur2 = u.buffs;
++                  const idx = cur2[k] === b ? k : cur2.indexOf(b);
++                  if (idx >= 0) {
++                    this._removeBuffAt(u, idx, false);
++                    if (b.onExpire) this._safeCall1(b.onExpire, { battle: this, unit: u, buff: b }, 'buff.onExpire', u);
++                  }
+                 }
+               }
+             }
+@@ -132,10 +165,11 @@
+         }
+         // natural HP regeneration
+         if (u.alive && u.deployed && !u.bossPool) {
+-          const regen = u.s.hpRegen;
+-          if (regen > 0 && u.hp < u.s.maxHp) {
++          const us = (!u._dirty && u._s) ? u._s : u.s;
++          const regen = us.hpRegen;
++          if (regen > 0 && u.hp < us.maxHp) {
+             u._regenAcc = (u._regenAcc ?? 0) + regen * dt;
+-            if (u._regenAcc >= 1 || u.hp + u._regenAcc >= u.s.maxHp) {
++            if (u._regenAcc >= 1 || u.hp + u._regenAcc >= us.maxHp) {
+               this.heal(u, u, u._regenAcc, { self: true, silent: true, regen: true });
+               u._regenAcc = 0;
+             }
+@@ -144,7 +178,7 @@
+       }
+     } finally {
+       this._buffDepth = depth;
+-      arr.length = 0; // a removed buff must not stay reachable through the scratch buffer
++      while (arr.length) arr.pop(); // a removed buff must not stay reachable through the scratch buffer
+     }
+   }
+ 
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/Battle.js /tmp/sp-e5cc-perf/server/sim/Battle.js
+--- a/server/sim/Battle.js	2026-11-28 03:48:42.015634059 +0000
++++ b/server/sim/Battle.js	2026-11-28 04:01:51.327414611 +0000
+@@ -125,6 +125,8 @@
+     this._startDeploying = false;
+     /** @type {import('./units.js').Unit[]} every unit ever created */
+     this.units = [];
++    /** @type {import('./units.js').Unit[]} units in creation order without dead enemies (compacted with enemies) */
++    this._tickUnits = [];
+     /** @type {import('./units.js').Unit[]} alive enemies (compacted each tick) */
+     this.enemies = [];
+     /** @type {import('./units.js').Unit[]} every ally unit (ops, tokens, devices; dead included) */
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/buffs.js /tmp/sp-e5cc-perf/server/sim/buffs.js
+--- a/server/sim/buffs.js	2026-11-28 03:48:42.017634053 +0000
++++ b/server/sim/buffs.js	2026-11-28 04:01:51.496414135 +0000
+@@ -202,13 +202,14 @@
+  * the initial range, Battle._refreshRange).
+  */
+ export function aggregateMods(buffs) {
+-  const add = Object.create(null);
+-  const mul = Object.create(null);
++  const add = new FlagSet();
++  const mul = new FlagSet();
+   const flags = new FlagSet();
+   let shield = 0;
+   let permRangeExtend = 0;
+   // dodge sources are independent rolls: total = 1 − Π(1 − p)^stacks (one single source keeps its exact value)
+-  const dodge = { dodgePhys: null, dodgeArts: null };
++  let dpN = 0, dpP = 0, dpMiss = 1;
++  let daN = 0, daP = 0, daMiss = 1;
+   for (let i = 0; i < buffs.length; i++) {
+     const b = buffs[i];
+     const st = b.stacks;
+@@ -218,24 +219,29 @@
+         const v = m[k];
+         if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+         if (k === 'shield') continue;
+-        if (k.endsWith('Mul')) mul[k] = (mul[k] ?? 1) * (st === 1 ? v : powi(v, st));
+-        else if ((k === 'dodgePhys' || k === 'dodgeArts') && v > 0) {
+-          const p = Math.min(1, v);
+-          const d = dodge[k];
+-          if (!d) dodge[k] = { n: st, p, miss: powi(1 - p, st) };
+-          else { d.n += st; d.miss *= powi(1 - p, st); }
++        if (k.charCodeAt(k.length - 1) === 108 && k.endsWith('Mul')) {
++          const prev = mul[k];
++          mul[k] = (prev === undefined ? 1 : prev) * (st === 1 ? v : powi(v, st));
++        } else if (k === 'dodgePhys' && v > 0) {
++          const p = v < 1 ? v : 1;
++          if (!dpN) { dpN = st; dpP = p; dpMiss = st === 1 ? 1 - p : powi(1 - p, st); }
++          else { dpN += st; dpMiss *= st === 1 ? 1 - p : powi(1 - p, st); }
++        } else if (k === 'dodgeArts' && v > 0) {
++          const p = v < 1 ? v : 1;
++          if (!daN) { daN = st; daP = p; daMiss = st === 1 ? 1 - p : powi(1 - p, st); }
++          else { daN += st; daMiss *= st === 1 ? 1 - p : powi(1 - p, st); }
+         } else {
+-          add[k] = (add[k] ?? 0) + v * st;
++          const prev = add[k];
++          add[k] = (prev === undefined ? 0 : prev) + v * st;
+           if (k === 'rangeExtend' && b.persist && b.duration === Infinity) permRangeExtend += v * st;
+         }
+       }
+     }
+-    if (b.flags) for (const k in b.flags) if (b.flags[k]) flags[k] = true;
++    const bf = b.flags;
++    if (bf) for (const k in bf) if (bf[k]) flags[k] = true;
+     if (b.shield > 0) shield += b.shield;
+   }
+-  for (const k of ['dodgePhys', 'dodgeArts']) {
+-    const d = dodge[k];
+-    if (d) add[k] = (add[k] ?? 0) + (d.n === 1 ? d.p : 1 - d.miss);
+-  }
++  if (dpN) add.dodgePhys = (add.dodgePhys ?? 0) + (dpN === 1 ? dpP : 1 - dpMiss);
++  if (daN) add.dodgeArts = (add.dodgeArts ?? 0) + (daN === 1 ? daP : 1 - daMiss);
+   return { add, mul, flags, shield, permRangeExtend };
+ }
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/content/devices.js /tmp/sp-e5cc-perf/server/sim/content/devices.js
+--- a/server/sim/content/devices.js	2026-11-28 03:48:42.019634048 +0000
++++ b/server/sim/content/devices.js	2026-11-28 04:01:51.615413801 +0000
+@@ -339,14 +339,26 @@
+     const f = DIR_VEC[raw];
+     if (!f) continue;
+     const dir = normDir(raw);
++    const opp = oppositeDir(dir);
+     const bb = d.raw?.skill?.bb ?? sp.blower?.bb ?? {};
++    const rec = {
++      fx: f[1], fy: f[0], dir, opp, bb,
++      charEqual: num(bb['blower_s_character[equal].atk'], 0),
++      charOpp: num(bb['blower_s_character[opposite].atk'], 0),
++      charVert: num(bb['blower_s_character[vertical].atk'], 0),
++      enemyEqual: 1 + num(bb['blower_s_enemy[equal].move_speed'], 0),
++      enemyOpp: 1 + num(bb['blower_s_enemy[opposite].move_speed'], 0),
++    };
+     const tiles = d.raw?.rangeTiles ?? [];
+     for (const p of tiles) {
+       if (!Array.isArray(p) || !battle.grid.inRect(p[0], p[1])) continue;
+       // world vector: x = col, y = row
+-      st.flow.set(p[0] * COLS + p[1], { fx: f[1], fy: f[0], dir, bb });
++      const k = p[0] * COLS + p[1];
++      st.flow.set(k, rec);
++      st.flowArr[k] = rec;
+     }
+   }
++  st.hasFlow = st.flow.size > 0;
+ }
+ 
+ /** 活性源石's tick: true damage no unit deals (无来源), tagged 'terrain' = 环境伤害 ("受到来自自然环境的伤害" content reads it). */
+@@ -450,7 +462,6 @@
+   return code;
+ }
+ 
+-function airflowRelation(dot) { return dot > 0.7 ? 'equal' : dot < -0.7 ? 'opposite' : 'vertical'; }
+ /** Operator ↔ blower: the same direction ⇒ 'equal', the reverse ⇒ 'opposite', perpendicular ⇒ 'vertical'. */
+ export function airflowRelationOf(unitDir, flowDir) {
+   const u = normDir(unitDir), f = normDir(flowDir);
+@@ -458,9 +469,12 @@
+ }
+ 
+ function tickAirflowAlly(battle, st, u) {
+-  const f = st.flow.get(u.tileR * COLS + u.tileC);
++  const f = st.flowArr[u.tileR * COLS + u.tileC];
+   let atk = 0;
+-  if (f && u.motion !== 'FLY') atk = num(f.bb[`blower_s_character[${airflowRelationOf(u.dir, f.dir)}].atk`], 0);
++  if (f && u.motion !== 'FLY') {
++    const ud = normDir(u.dir);
++    atk = ud === f.dir ? f.charEqual : ud === f.opp ? f.charOpp : f.charVert;
++  }
+   if (atk === (u.mem.airAtk ?? 0)) return;
+   u.mem.airAtk = atk;
+   if (atk) battle.addBuff(u, { key: AIRFLOW, refresh: 'replace', mods: { atkPct: atk } });
+@@ -473,13 +487,16 @@
+   let mul = 1;
+   if (!e.hidden && px != null) {
+     const r = Math.round(e.y), c = Math.round(e.x);
+-    const f = r >= 0 && r < ROWS && c >= 0 && c < COLS ? st.flow.get(r * COLS + c) : null;
+-    const vx = e.x - px, vy = e.y - py;
+-    const v = hypot(vx, vy);
+-    if (f && v > 1e-6) {
+-      const rel = airflowRelation((vx * f.fx + vy * f.fy) / v);
+-      if (rel !== 'vertical') mul = 1 + num(f.bb[`blower_s_enemy[${rel}].move_speed`], 0);
+-    } else if (f && v <= 1e-6) mul = e.mem.airMul ?? 1; // paused this tick (attack pause / blocked): keep the last push
++    const f = r >= 0 && r < ROWS && c >= 0 && c < COLS ? st.flowArr[r * COLS + c] : null;
++    if (f) {
++      const vx = e.x - px, vy = e.y - py;
++      const v = vx === 0 ? Math.abs(vy) : vy === 0 ? Math.abs(vx) : hypot(vx, vy);
++      if (v > 1e-6) {
++        const dot = (vx * f.fx + vy * f.fy) / v;
++        if (dot > 0.7) mul = f.enemyEqual;
++        else if (dot < -0.7) mul = f.enemyOpp;
++      } else mul = e.mem.airMul ?? 1; // paused this tick (attack pause / blocked): keep the last push
++    }
+   }
+   if (!(mul >= 0)) mul = 0;
+   if (mul === (e.mem.airMul ?? 1)) return;
+@@ -497,19 +514,50 @@
+     if (u.mem.terrain === TERRAIN.mire) tickMire(battle, st, u);
+     else if (u.mem.terrain === TERRAIN.infection) touchInfection(battle, st, u);
+   }
+-  if (st.flow.size) { if (u.side === 'ally') tickAirflowAlly(battle, st, u); else tickAirflowEnemy(battle, st, u); }
++  if (st.hasFlow) { if (u.side === 'ally') tickAirflowAlly(battle, st, u); else tickAirflowEnemy(battle, st, u); }
+ }
+ 
+ function ensureTick(battle, st) {
+   if (st.ticking) return;
+-  if (!st.hasTerrain && !st.flow.size && !st.turrets.size) return;
++  if (!st.hasTerrain && !st.hasFlow && !st.turrets.size) return;
+   st.ticking = true;
+   battle.on('tick', ({ dt }) => {
+-    if (st.hasTerrain || st.flow.size) {
+-      for (const u of battle.allyUnits) refreshUnit(battle, st, u);
+-      for (const e of battle.enemies) refreshUnit(battle, st, e);
++    if (st.hasTerrain || st.hasFlow) {
++      const allies = battle.allyUnits;
++      for (let i = 0, n = allies.length; i < n; i++) {
++        const u = allies[i];
++        if (!u.alive || !u.deployed || u.kind === 'device') continue;
++        const m = u.mem;
++        if (m.terrainImmune) continue;
++        // Static terrain/airflow fast-skip for stationary allies not on mire/infection
++        const tk = u.tileR * COLS + u.tileC;
++        const fly = u.isFlying;
++        if (m._dKey === tk && m._dDir === u.dir && m._dFly === fly && m._dHid === u.hidden && m._dMot === u.motion) {
++          if (m.terrain === TERRAIN.mire) tickMire(battle, st, u);
++          else if (m.terrain === TERRAIN.infection) touchInfection(battle, st, u);
++          continue;
++        }
++        m._dKey = tk; m._dDir = u.dir; m._dFly = fly; m._dHid = u.hidden; m._dMot = u.motion;
++        if (st.hasTerrain) {
++          enterTerrain(battle, st, u, terrainFor(battle, st, u));
++          if (m.terrain === TERRAIN.mire) tickMire(battle, st, u);
++          else if (m.terrain === TERRAIN.infection) touchInfection(battle, st, u);
++        }
++        if (st.hasFlow) tickAirflowAlly(battle, st, u);
++      }
++      const enemies = battle.enemies;
++      for (let i = 0, n = enemies.length; i < n; i++) {
++        const e = enemies[i];
++        if (!e.alive || !e.deployed || e.kind === 'device' || e.mem.terrainImmune) continue;
++        if (st.hasTerrain) {
++          enterTerrain(battle, st, e, terrainFor(battle, st, e));
++          if (e.mem.terrain === TERRAIN.mire) tickMire(battle, st, e);
++          else if (e.mem.terrain === TERRAIN.infection) touchInfection(battle, st, e);
++        }
++        if (st.hasFlow) tickAirflowEnemy(battle, st, e);
++      }
+     }
+-    for (const u of st.turrets.values()) tickTurret(battle, u, dt);
++    if (st.turrets.size) for (const u of st.turrets.values()) tickTurret(battle, u, dt);
+   });
+   // a unit that (re)deploys / spawns starts fresh (death drops its buffs) and gets its tile's terrain at once: smog
+   // must already hide an operator from the first enemy shot of the battle. A 【移动】 (ctx.move: 乌尔比安 S3,
+@@ -519,6 +567,7 @@
+     const u = ctx.unit;
+     if (!u || !u.mem || u.kind === 'device') return;
+     if (!ctx.move) { u.mem.terrain = 0; u.mem.airAtk = 0; u.mem.airMul = 1; u.mem.airPx = null; }
++    u.mem._dKey = -1;
+     refreshUnit(battle, st, u);
+   }, { priority: 90 });
+ }
+@@ -540,6 +589,8 @@
+     terrain: new Uint8Array(ROWS * COLS),
+     hasTerrain: false,
+     flow: new Map(),
++    flowArr: new Array(ROWS * COLS).fill(null),
++    hasFlow: false,
+     turrets: new Map(),
+     platformOn: new Set(),
+     platformOff: new Set(),
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/content/enemies/helpers.js /tmp/sp-e5cc-perf/server/sim/content/enemies/helpers.js
+--- a/server/sim/content/enemies/helpers.js	2026-11-28 03:48:42.021634042 +0000
++++ b/server/sim/content/enemies/helpers.js	2026-11-28 04:01:51.528414045 +0000
+@@ -181,6 +181,7 @@
+     if (!a) continue;
+     if (a.cd != null) a.left = num(a.left, num(a.icd, 0));
+     if (a.atk && a.own) ab.ownTurn = true;   // enemies.js onTick: a turn without a swing (attackTurnSkill ownOnly)
++    if (a.tick || (a.fire && a.cd != null) || (a.atk && a.own)) ab.hasTick = true;
+     ab.list.push(a);
+     if (a.spawn) safe(b, e, () => a.spawn(b, e, a, ab));
+   }
+@@ -191,6 +192,14 @@
+   try { return fn(); } catch (err) { b._handlerError('content:enemies', e, err); return undefined; }
+ }
+ 
++export function safe3(b, e, fn, a1, a2, a3) {
++  try { return fn(a1, a2, a3); } catch (err) { b._handlerError('content:enemies', e, err); return undefined; }
++}
++
++export function safe4(b, e, fn, a1, a2, a3, a4) {
++  try { return fn(a1, a2, a3, a4); } catch (err) { b._handlerError('content:enemies', e, err); return undefined; }
++}
++
+ function dispatch(b, e, name, c) {
+   const ab = e && e.mem && e.mem.ab;
+   if (!ab) return false;
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/content/enemies.js /tmp/sp-e5cc-perf/server/sim/content/enemies.js
+--- a/server/sim/content/enemies.js	2026-11-28 03:48:42.020634045 +0000
++++ b/server/sim/content/enemies.js	2026-11-28 04:01:51.512414090 +0000
+@@ -114,7 +114,7 @@
+ // Every name this file exported before the split is still exported from here.
+ 
+ import { TICK } from '../constants.js';
+-import { stOf, abOf, attach, safe, dispatch, canCast, elem, alliesInTiles, castSlot } from './enemies/helpers.js';
++import { stOf, abOf, attach, safe, safe3, safe4, dispatch, canCast, elem, alliesInTiles, castSlot } from './enemies/helpers.js';
+ import { INVISIBLE_KITS } from './enemies/invisible.js';
+ import { TIMES_KITS } from './enemies/times.js';
+ import { ELEMENT_KITS } from './enemies/element.js';
+@@ -316,38 +316,35 @@
+   const n = list.length;
+   for (let i = 0; i < n; i++) {
+     const e = list[i];
+-    if (!e || !e.alive || e.mem.carrier || !e.mem.ab) continue;
++    if (!e || !e.alive || e.mem.carrier) continue;
+     const ab = e.mem.ab;
+-    for (let j = 0; j < ab.list.length; j++) {
+-      const a = ab.list[j];
++    if (!ab || !ab.hasTick) continue;
++    const alist = ab.list;
++    for (let j = 0, m = alist.length; j < m; j++) {
++      const a = alist[j];
+       if (!e.alive) break;
+       if (a.tick) {
+-        if (!(a.sil && e.s.flags.silence)) {
+-          if (!(a.iv > 0)) safe(b, e, () => a.tick(b, e, a, dt));
++        if (!(a.sil && (e._dirty ? e.s : e._s).flags.silence)) {
++          if (!(a.iv > 0)) safe4(b, e, a.tick, b, e, a, dt);
+           else {
+             a._acc = (a._acc ?? 0) + dt;
+             let k = 0;
+-            while (a._acc >= a.iv - 1e-9 && k++ < 4 && e.alive) { a._acc -= a.iv; safe(b, e, () => a.tick(b, e, a, a.iv)); } // loop-cap: at most 4 ability ticks
++            while (a._acc >= a.iv - 1e-9 && k++ < 4 && e.alive) { a._acc -= a.iv; safe4(b, e, a.tick, b, e, a, a.iv); } // loop-cap: at most 4 ability ticks
+           }
+         }
+       }
+       if (a.fire && a.cd != null) {
+         a.left -= dt;
+         // an attack-class skill (`atk`) waits for the attack's turn instead (attackSlotSkill)
+-        if (!a.atk && a.left <= 1e-9 && canCast(e, a.sil, b) && (!a.cond || safe(b, e, () => a.cond(b, e, a)))) castNow(b, e, a);
++        if (!a.atk && a.left <= 1e-9 && canCast(e, a.sil, b) && (!a.cond || safe3(b, e, a.cond, b, e, a))) castNow(b, e, a);
+       }
+     }
+-    // An attack-class skill with a trigger selector of its own (`own`: 卢西恩 / 不祥幻影's aoe, 「仅在半径2范围内存在我方单位时
+-    // 触发」) also takes a turn when the attack is ready and no swing started this tick — the attack has no target (a melee
+-    // enemy nobody blocks: 卢西恩 past his blocker) —, PRTS 「可以攻击时不进行攻击，改为触发技能」 read as the attack's
+-    // cooldown being over (DESIGN §35.29). The attack cooldown restarts as after a strike, or at the skill's longer clip
+-    // (attackCdAfter, DESIGN §35.54). [ASSUMED] the effect comes at once (no wind-up: no swing), and the refusals of a
+-    // normal attack hold (恐惧 / 缴械 / 战栗 while blocked); an enemy that makes no normal attack (`profile.noAttack`) has
+-    // none to give up, its cooldown still running out.
+-    if (ab.ownTurn && e.alive && !e.swing && !(e.atkCd > 0)
+-      && !e.s.flags.fear && !e.s.flags.disarm && !(e.s.flags.tremble && e.blockedBy)) {
+-      const a = attackTurnSkill(b, e, true);
+-      if (a) e.atkCd = attackCdAfter(e, a);
++    if (ab.ownTurn && e.alive && !e.swing && !(e.atkCd > 0)) {
++      const ef = (e._dirty ? e.s : e._s).flags;
++      if (!ef.fear && !ef.disarm && !(ef.tremble && e.blockedBy)) {
++        const a = attackTurnSkill(b, e, true);
++        if (a) e.atkCd = attackCdAfter(e, a);
++      }
+     }
+   }
+ }
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/skills.js /tmp/sp-e5cc-perf/server/sim/skills.js
+--- a/server/sim/skills.js	2026-11-28 03:48:42.041633986 +0000
++++ b/server/sim/skills.js	2026-11-28 04:01:51.544414000 +0000
+@@ -236,9 +236,11 @@
+   }
+ 
+   get spCost() {
+-    const c = Math.floor(this.baseSpCost * this.spCostMul + (this.unit.s ? this.unit.s.spCostFlat : 0));
++    const u = this.unit;
++    const us = u ? ((!u._dirty && u._s) ? u._s : u.s) : null;
++    const c = Math.floor(this.baseSpCost * this._spCostMul + (us ? us.spCostFlat : 0));
+     // content writes spCostMul / spCostFlat: a NaN/Infinity cost would freeze SP forever — use the base cost instead
+-    return Number.isFinite(c) ? Math.max(0, c) : this.baseSpCost;
++    return Number.isFinite(c) ? (c > 0 ? c : 0) : this.baseSpCost;
+   }
+ 
+   /** SP cost multiplier (content-writable). Invalid values count as 1; SP/charges are re-normalised immediately. */
+@@ -347,17 +349,22 @@
+ 
+   /** Add SP (fires the `spGain` hook). Ignored while a duration/ammo/toggle skill runs (its bar shows the skill). */
+   // ignoreLock is reserved for explicitly documented exceptions (黄沙罗盘), not ordinary SP gifts.
+-  gainSp(amount, reason = 'time', silent = false, { ignoreLock = false } = {}) {
++  gainSp(amount, reason = 'time', silent = false, opts = null) {
+     if (this.noSkill || this.kind === 'passive' || !(amount > 0)) return 0;
+-    if (this.active && this.isTimed && reason !== 'init' && !ignoreLock) return 0;
++    const ignoreLock = opts ? !!opts.ignoreLock : false;
++    const timed = this.kind === 'duration' || this.kind === 'ammo' || this.kind === 'toggle';
++    if (this.active && timed && reason !== 'init' && !ignoreLock) return 0;
++    const u = this.unit;
++    const us = (!u._dirty && u._s) ? u._s : u.s;
+     // 阻回 (the operators' 凋亡 burst, attack/element.js): "停止并阻止任意形式的技力回复" — no SP of any kind (time, attack, hurt, gifts)
+-    if (reason !== 'init' && !ignoreLock && this.unit.s.flags.noSp) return 0;
+-    let cost = this.spCost;
++    if (reason !== 'init' && !ignoreLock && us.flags.noSp) return 0;
++    let cost = Math.floor(this.baseSpCost * this._spCostMul + us.spCostFlat);
++    cost = Number.isFinite(cost) ? (cost > 0 ? cost : 0) : this.baseSpCost;
+     if (this.charges >= this.maxCharges && this.sp >= cost) return 0;
+     let amt = amount;
+     const b = this.battle;
+     if (!silent && b._hooks.spGain) {
+-      const ctx = { unit: this.unit, amount: amt, reason, skill: this };
++      const ctx = { unit: u, amount: amt, reason, skill: this };
+       b.emit('spGain', ctx);
+       amt = Number.isFinite(ctx.amount) ? ctx.amount : 0;
+       if (!(amt > 0)) return 0;
+@@ -367,7 +374,8 @@
+       if (this.charges >= this.maxCharges && this.sp >= cost) return 0;
+     }
+     if (cost <= 0) return 0; // free skills never recharge (see reset)
+-    const before = this.spTotal;
++    const reportRes = reason === 'bond' || reason === 'talent' || reason === 'skill';
++    const before = reportRes ? this.spTotal : 0;
+     this.sp += amt;
+     // within 1e-9 of the cost is the cost (the timer tolerance of `timeLeft` below; PR #402): 300 time gains of 1/30 SP
+     // add up to 9.999999999999975 in floating point, which held a 10-SP charge one tick
+@@ -378,8 +386,8 @@
+     }
+     if (this.charges >= this.maxCharges) this.sp = cost;
+     // #657: only extra recovery, after hooks, charge rollover and the cap; never the mutable spGain request.
+-    if (reason === 'bond' || reason === 'talent' || reason === 'skill') {
+-      b.resourceNumber?.(this.unit, 'sp', this.spTotal - before, reason);
++    if (reportRes) {
++      b.resourceNumber?.(u, 'sp', this.spTotal - before, reason);
+     }
+     return amt;
+   }
+@@ -400,46 +408,49 @@
+   tick(dt) {
+     if (this.noSkill) return;
+     const u = this.unit;
+-    if (this.kind !== 'passive' && this.sp > this.spCost) this._normalize();
+-    if (this.active && this.kind !== 'passive') {
++    const kind = this.kind;
++    if (kind !== 'passive' && this.sp > 0) {
++      const us0 = (!u._dirty && u._s) ? u._s : u.s;
++      let c0 = Math.floor(this.baseSpCost * this._spCostMul + us0.spCostFlat);
++      c0 = Number.isFinite(c0) ? (c0 > 0 ? c0 : 0) : this.baseSpCost;
++      if (this.sp > c0) this._normalize();
++    }
++    if (this.active && kind !== 'passive') {
+       if (this.spec.onTick) this._call('onTick', { dt });
+-      if (this.kind === 'duration' || (this.kind === 'ammo' && Number.isFinite(this.timeLeft))) {
++      if (kind === 'duration' || (kind === 'ammo' && Number.isFinite(this.timeLeft))) {
+         this.timeLeft -= dt;
+         if (this.timeLeft <= 1e-9) { this.end('duration'); }
+       }
+-    } else if (this.active && this.kind === 'passive' && this.spec.onTick) {
++    } else if (this.active && kind === 'passive' && this.spec.onTick) {
+       this._call('onTick', { dt });
+     }
+-    // natural SP recovery stops only under 阻回 (noSp; a running timed skill holds it too) — not while 晕眩 / 冻结 / 浮空
+-    // keep the unit from acting: PRTS 技能 "在阻回状态或技力条已满时，保留剩余冷却时间，计时暂停"; PRTS 异常效果 STUNNED
+-    // "无法攻击、释放技能、阻挡敌人类单位" says nothing of SP (community report #18: 洛洛's S2 self-stun froze her SP)
+-    if (this.spType === 'time' && !(this.active && this.isTimed) && !u.s.flags.noSp && u.alive && u.deployed && !u.hidden) {
+-      const rate = u.s.spRecovery;
+-      if (rate > 0) this.gainSp(rate * dt, 'time');
+-    }
+-    if (!u.canAct) return;
+-    // PRTS 卫戍协议/帮助, removed 2026-03-14: 斩业星熊 S3 closes after half its duration
+-    // when an enemy is in its running range. Use the manual close so the kit enters 临死模式.
+-    if (this.rule === 'AUTO_STOP' && this.active && this.timeLeft < this.duration / 2 && !this._opCooling() && !u.s.flags.silence) {
++    const timed = this.kind === 'duration' || this.kind === 'ammo' || this.kind === 'toggle';
++    // natural SP recovery stops only under 阻回 (noSp; a running timed skill holds it too)
++    if (this.spType === 'time' && !(this.active && timed) && u.alive && u.deployed && !u.hidden) {
++      const us = (!u._dirty && u._s) ? u._s : u.s;
++      if (!us.flags.noSp) {
++        const rate = us.spRecovery;
++        if (rate > 0) this.gainSp(rate * dt, 'time');
++      }
++    }
++    if (!u.alive || !u.deployed || u.hidden) return;
++    const us = (!u._dirty && u._s) ? u._s : u.s;
++    if (us.flags.stun) return;
++    if (this.rule === 'AUTO_STOP' && this.active && this.timeLeft < this.duration / 2 && !this._opCooling() && !us.flags.silence) {
+       if (this.battle.rangeChanged(u)) this.battle._refreshRange(u);
+       if (this.battle.anyEnemyInKeys(u.rangeKeys, u)) {
+         this.opReadyAt = this.battle.time + AUTO_OP_COOLDOWN;
+         this.end('manual');
+       }
+     }
+-    // a DEFAULT cast bound to an ally condition (塞雷娅 S1) replaces the attack about to be made: should the condition
+-    // have failed before that attack (the ally healed meanwhile), the cast is withdrawn — no heal mode stays behind
+     if (this.pending && this.triggerAllies && this.rule !== 'SKILL_RANGE' && !this._allyTriggerSatisfied()) {
+       this.end('withdrawn');
+       this.addCharge(1);
+     }
+-    if (!this.ready || u.s.flags.silence) return;
+-    if (this.active && this.isTimed) return;
+-    // a cast "next attack" still waits for its attack: another charge now would be spent on the same attack
++    if (this.kind === 'passive' || this.charges < 1 || ((!u._dirty && u._s) ? u._s : u.s).flags.silence) return;
++    if (this.active && timed) return;
+     if (this.pending || this._opCooling()) return;
+-    // an instant / charge skill with no attack of its own is cast at most once per attack interval of its unit
+-    // (activate sets nextCastAt; GitHub #298): the casts checked here wait for it — the unit's attacks are not touched
+-    if (!this.isTimed && !this.spec.attack && this.battle.time < this.nextCastAt - 1e-9) return;
++    if (!timed && !this.spec.attack && this.battle.time < this.nextCastAt - 1e-9) return;
+     if (TICK_RULES.has(this.rule)) {
+       if (this._tickRuleSatisfied()) this.activate(this.rule);
+     } else if (this.rule !== 'TAKE_DAMAGE' && this.rule !== 'NEVER') {
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/snapshot.js /tmp/sp-e5cc-perf/server/sim/snapshot.js
+--- a/server/sim/snapshot.js	2026-11-28 03:48:42.042633983 +0000
++++ b/server/sim/snapshot.js	2026-11-28 04:01:51.559413958 +0000
+@@ -88,8 +88,8 @@
+ }
+ 
+ /** Status flag bitmask. */
+-export function flagsOf(u) {
+-  const f = u.s.flags;
++export function flagsOf(u, us = (!u._dirty && u._s) ? u._s : u.s) {
++  const f = us.flags;
+   let bits = 0;
+   if (u.side === 'enemy' ? !!u.blockedBy : u.blocking.length > 0) bits |= UF.BLOCKED;
+   if (f.stun && !f.freeze && !f.sleep) bits |= UF.STUNNED;
+@@ -100,7 +100,11 @@
+   // blocked 逐火 余烬 is drawn solid while the team beats it, and for 3 s after it slips away
+   if (u.side === 'enemy' ? (f.stealth && enemyStealthed(u)) || f.camou : f.stealth || f.camou) bits |= UF.STEALTH;
+   if (u.skill && u.skill.active && u.skill.kind !== 'passive') bits |= UF.SKILL;
+-  if (u.s.shield > 0 || u.buffs.some((b) => b.shieldHits > 0)) bits |= UF.SHIELD;
++  if (us.shield > 0) bits |= UF.SHIELD;
++  else {
++    const buffs = u.buffs;
++    for (let i = 0; i < buffs.length; i++) if (buffs[i].shieldHits > 0) { bits |= UF.SHIELD; break; }
++  }
+   if (f.invulnerable) bits |= UF.INVULN;
+   if (f.cold) bits |= UF.COLD;
+   if (f.sleep) bits |= UF.SLEEP;
+@@ -109,9 +113,9 @@
+ }
+ 
+ /** Animation code. */
+-export function animOf(u, t) {
++export function animOf(u, t, us = (!u._dirty && u._s) ? u._s : u.s) {
+   if (!u.alive) return ANIM.DIE;
+-  if (u.s.flags.stun) return ANIM.STUN;
++  if (us.flags.stun) return ANIM.STUN;
+   if (t - u.deployedAt < DEPLOY_ANIM_TIME && u.side === 'ally') return ANIM.DEPLOY;
+   if (t < (u.skillAnimUntil ?? -1)) return ANIM.SKILL;
+   if (t - u.lastAttackAt < ATTACK_ANIM_TIME) return u.skill && u.skill.active && u.skill.kind !== 'passive' ? ANIM.SKILL : ANIM.ATTACK;
+@@ -122,6 +126,7 @@
+ 
+ /** Snapshot tuple for one unit. */
+ export function unitTuple(u, t) {
++  const us = (!u._dirty && u._s) ? u._s : u.s;
+   const sk = u.skill;
+   let spMax = sk && !sk.noSkill ? sk.spCost : 0;
+   let sp = sk && !sk.noSkill ? sk.sp : 0;
+@@ -137,11 +142,11 @@
+   // hp is rounded up (a living unit never shows 0) but never above the rounded max HP. A countdown summon (医疗探机, 海嗣 …:
+   // content/tokens.js startCountdown) shows the share of its life left instead — its bar runs down like a timer and it
+   // leaves when it is empty (community report of 2026-10-06; its HP itself never moves: 无敌, 禁疗)
+-  const maxHp = Math.max(1, Math.round(u.s.maxHp));
++  const maxHp = Math.max(1, Math.round(us.maxHp));
+   const cd = u.alive ? u.countdown : null;
+   const left = cd ? Math.max(0, Math.min(1, (cd.until - t) / Math.max(1e-9, cd.until - cd.from))) : 1;
+   const hp = u.alive ? Math.min(Math.max(1, Math.ceil(cd ? maxHp * left : u.hp)), maxHp) : 0;
+-  return [u.id, r2(u.x), r2(u.y), hp, maxHp, r1(sp), spMax, flagsOf(u), animOf(u, t)];
++  return [u.id, r2(u.x), r2(u.y), hp, maxHp, r1(sp), spMax, flagsOf(u, us), animOf(u, t, us)];
+ }
+ 
+ /**
+@@ -287,7 +292,8 @@
+  */
+ export function snapshotUnits(units, t, unitStats = null) {
+   const out = [];
+-  for (const u of units) {
++  for (let i = 0, n = units.length; i < n; i++) {
++    const u = units[i];
+     if (u.hidden) continue;
+     if ((u.alive && u.deployed) || (!u.alive && t - u.deathAt < DIE_ANIM_TIME && u.deathAt > -Infinity)) {
+       out.push(unitTuple(u, t));
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/targeting.js /tmp/sp-e5cc-perf/server/sim/targeting.js
+--- a/server/sim/targeting.js	2026-11-28 03:48:42.042633983 +0000
++++ b/server/sim/targeting.js	2026-11-28 04:01:51.575413913 +0000
+@@ -69,7 +69,7 @@
+  * 不被阻挡的3秒后重新进入隐匿" — constants.js STEALTH_RESTORE, or the source's own "（解除阻挡N秒后恢复）").
+  */
+ export function enemyStealthed(e) {
+-  const f = e.s.flags;
++  const f = (e._dirty ? e.s : e._s).flags;
+   if (!f.stealth || f.reveal || e.blockedBy) return false;
+   if (!f.stealthOff) return true;
+   for (const b of e.buffs) if (b.flags && b.flags.stealth && !e.findBuff(stealthOffKey(b.key))) return true;
+@@ -83,7 +83,7 @@
+  */
+ export function canTargetEnemy(attacker, e, profile) {
+   if (!e.alive || e.hidden || !e.deployed) return false;
+-  const f = e.s.flags;
++  const f = (e._dirty ? e.s : e._s).flags;
+   if (f.untargetable || (f.sleep && !(profile && profile.hitSleep))) return false;
+   if (f.stealth && enemyStealthed(e)) return false;
+   // `dollHitsFly`: a 傀儡师 whose <替身> state hits air (风丸 — PRTS 特性备注 「<替身>状态下可对空，由技能产生的召唤物不可对空」,
+@@ -127,7 +127,7 @@
+  */
+ export function canTargetAlly(e, a, ranged) {
+   if (!a.alive || !a.deployed || a.hidden || a.kind === 'device') return false;
+-  const f = a.s.flags;
++  const f = (a._dirty ? a.s : a._s).flags;
+   if (f.untargetable || f.sleep) return false;
+   if (ranged && (f.stealth || f.camou) && (e.blockedBy !== a || (e.profile && e.profile.blockFree))) return false;
+   if (f.liftoff && evadesGround(e, a)) return false;
+diff -ruN '--exclude=.git' '--exclude=tools' /tmp/sp-e5cc-base/server/sim/units.js /tmp/sp-e5cc-perf/server/sim/units.js
+--- a/server/sim/units.js	2026-11-28 03:48:42.042633983 +0000
++++ b/server/sim/units.js	2026-11-28 04:01:51.591413868 +0000
+@@ -30,17 +30,19 @@
+  * compared when the recalculation runs, by Object.is — never inferred from the marks — so a buff field changed in place
+  * without a mark (a shield's absorbed points, attack/effects.js) counts exactly as the full recalculation counts it.
+  */
+-const BASE_INPUTS = Object.freeze(['maxHp', 'atk', 'def', 'res', 'aspd', 'bat', 'blockCnt', 'moveSpeed', 'massLevel', 'tauntLevel',
+-  'spRecovery', 'hpRecoveryPerSec']);
+ const MODS_END = Object.freeze({}), FLAGS_END = Object.freeze({});   // list separators no key or value can equal
+ 
+ /** @param {Unit} u @returns {any[]} */
+ function recalcInputs(u) {
+-  const out = [];
+   const b = u.base;
+-  for (let j = 0; j < BASE_INPUTS.length; j++) out.push(b[BASE_INPUTS[j]]);
+-  out.push(u.cultMul, u.mem.moveSpeedFloor, u.buffs.length);
+-  for (const bf of u.buffs) {
++  const buffs = u.buffs;
++  const out = [
++    b.maxHp, b.atk, b.def, b.res, b.aspd, b.bat, b.blockCnt, b.moveSpeed, b.massLevel, b.tauntLevel,
++    b.spRecovery, b.hpRecoveryPerSec,
++    u.cultMul, u.mem.moveSpeedFloor, buffs.length,
++  ];
++  for (let j = 0; j < buffs.length; j++) {
++    const bf = buffs[j];
+     out.push(bf.stacks, bf.shield, bf.persist, bf.duration);
+     const m = bf.mods;
+     if (m) for (const k in m) out.push(k, m[k]);
+@@ -54,12 +56,16 @@
+ 
+ /** Whether recalcInputs(u) would give `prev` again (without building it). @param {Unit} u @param {any[]} prev */
+ function sameRecalcInputs(u, prev) {
+-  let i = 0;
+   const b = u.base;
+-  for (let j = 0; j < BASE_INPUTS.length; j++) if (!Object.is(b[BASE_INPUTS[j]], prev[i++])) return false;
+-  if (u.cultMul !== prev[i++] || !Object.is(u.mem.moveSpeedFloor, prev[i++])) return false;
++  if (
++    !Object.is(b.maxHp, prev[0]) || !Object.is(b.atk, prev[1]) || !Object.is(b.def, prev[2]) || !Object.is(b.res, prev[3]) ||
++    !Object.is(b.aspd, prev[4]) || !Object.is(b.bat, prev[5]) || !Object.is(b.blockCnt, prev[6]) || !Object.is(b.moveSpeed, prev[7]) ||
++    !Object.is(b.massLevel, prev[8]) || !Object.is(b.tauntLevel, prev[9]) || !Object.is(b.spRecovery, prev[10]) || !Object.is(b.hpRecoveryPerSec, prev[11]) ||
++    u.cultMul !== prev[12] || !Object.is(u.mem.moveSpeedFloor, prev[13])
++  ) return false;
+   const buffs = u.buffs;
+-  if (buffs.length !== prev[i++]) return false;
++  if (buffs.length !== prev[14]) return false;
++  let i = 15;
+   for (let j = 0; j < buffs.length; j++) {
+     const bf = buffs[j];
+     if (!Object.is(bf.stacks, prev[i++]) || !Object.is(bf.shield, prev[i++]) || bf.persist !== prev[i++] || !Object.is(bf.duration, prev[i++])) return false;
+@@ -322,7 +328,7 @@
+     if (this.side !== 'enemy') return this.motion === 'FLY';
+     // An enemy's answer needs the flags. A fresh stats object means they were recomputed (buffs added / expired);
+     // `motion` is compared by value because content writes it directly (forms, 起飞). Both unchanged → the cache stands.
+-    const s = this.s;
++    const s = this._dirty ? this.s : this._s;
+     if (s === this._flyS && this.motion === this._flyMotion) return this._flying;
+     const f = s.flags;
+     const v = f.levitate ? true : f.groundbind ? false : this.motion === 'FLY' || !!f.float;

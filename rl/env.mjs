@@ -1326,10 +1326,16 @@ export class SPEnv {
       const s = this._seat(slot, ps), E = (P.enc ||= new Encoder(m.gd, { vocabGd: this.vocabGd, version: 3, ext: { board: true } })), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
       E.encode(m, ps, { kind: 'prep', actions: 0, freezes: 0, lp0: s.lp0, humans: slot.humans, rules: this.rules, cache: {} }, ob, mk);
       let ref = null; const joint = !!P.spatial.m.joint; // (P2 11-16) joint head: every candidate next to the current layout (candidate 0)
+      const o2 = Float32Array.from(ob);
+      let baseCache = null;
       const out = C.cands.map((plan, j) => {
         const pl = new Map(); for (const p of C.chosen) { const k = plan.get(p.uid); if (k) pl.set(p.uid, [k, plan.dirs?.get(p.uid) ?? 'RIGHT']); }
-        const bs = E.boardSlice(m, ps, pl), o2 = Float32Array.from(ob); o2.set(bs.v, bs.off); const r = P.spatial.forward(o2, null, ref).logits;
-        if (joint && j === 0) ref = P.spatial.lastRef; return [r[0], r[1], r[2], r[3]];
+        const bs = E.boardSlice(m, ps, pl);
+        if (!baseCache) baseCache = P.spatial.prepareBase(ob, bs.off, bs.v.length);
+        o2.set(bs.v, bs.off);
+        const r = P.spatial.forwardPatched(o2, baseCache, null, ref).logits;
+        if (joint && j === 0) ref = P.spatial.lastRef;
+        return [r[0], r[1], r[2], r[3]];
       });
       let idx = 0;
       if (P.mode === 'score') { for (let j = 1; j < out.length; j++) if (out[j][0] > out[idx][0]) idx = j; }
@@ -1344,9 +1350,14 @@ export class SPEnv {
   _bossSpatialScores(m, ps, slot, C) {
     const P = this.bspatial, s = this._seat(slot, ps), E = (P.enc ||= new Encoder(m.gd, { vocabGd: this.vocabGd, version: 3, ext: { board: true } })), ob = new Float32Array(E.dim), mk = new Uint8Array(E.A);
     E.encode(m, ps, { kind: 'prep', actions: 0, freezes: 0, lp0: s.lp0, humans: slot.humans, rules: this.rules, cache: {} }, ob, mk);
+    const o2 = Float32Array.from(ob);
+    let baseCache = null;
     return C.cands.map((plan) => {
       const pl = new Map(); for (const p of C.chosen) { const k = plan.get(p.uid); if (k) pl.set(p.uid, [k, plan.dirs?.get(p.uid) ?? 'RIGHT']); }
-      const bs = E.boardSlice(m, ps, pl), o2 = Float32Array.from(ob); o2.set(bs.v, bs.off); return P.spatial.forward(o2, null).logits[P.out];
+      const bs = E.boardSlice(m, ps, pl);
+      if (!baseCache) baseCache = P.spatial.prepareBase(ob, bs.off, bs.v.length);
+      o2.set(bs.v, bs.off);
+      return P.spatial.forwardPatched(o2, baseCache, null).logits[P.out];
     });
   }
 

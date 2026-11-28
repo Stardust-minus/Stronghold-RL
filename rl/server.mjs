@@ -14,37 +14,52 @@
 import { SPEnv } from './env.mjs';
 
 let env = null, pending = Buffer.alloc(0);
+let frameBuf = Buffer.allocUnsafe(0);
+let actScratch = new Int32Array(64);
 const out = (type, payload = Buffer.alloc(0)) => {
-  const head = Buffer.alloc(5); head.writeUInt32LE(payload.length + 1, 0); head.writeUInt8(type, 4);
+  const head = Buffer.allocUnsafe(5); head.writeUInt32LE(payload.length + 1, 0); head.writeUInt8(type, 4);
   process.stdout.write(Buffer.concat([head, payload]));
 };
 const pad4 = (n) => (n + 3) & ~3;
-function batchFrame(b) {
+function writeBatchFrame(b) {
   const { n, D, A, terms } = b, t = terms.length;
   const W = env.termWidth || 9; // termInfo floats per terminal: 9, or 18 with reward version 2 (its components)
-  const size = 32 + 12 * n + 4 * n * D + pad4(n * A) + 4 * (2 + W) * t;
-  const buf = Buffer.alloc(size);
-  let o = 0;
+  const payloadSize = 32 + 12 * n + 4 * n * D + pad4(n * A) + 4 * (2 + W) * t;
+  const totalSize = 5 + payloadSize;
+  if (frameBuf.length < totalSize) frameBuf = Buffer.allocUnsafe(Math.max(totalSize, frameBuf.length * 2));
+  const buf = frameBuf;
+  buf.writeUInt32LE(payloadSize + 1, 0);
+  buf.writeUInt8(3, 4);
+  let o = 5;
   const i32 = (v) => { buf.writeInt32LE(v, o); o += 4; };
   const st = env.stats;
   i32(n); i32(t); i32(D); i32(A); i32(st.matches); i32(st.errors + st.failed); i32(st.rejected); i32(st.violations);
-  const copy = (arr, bytes) => { Buffer.from(arr.buffer, arr.byteOffset, bytes).copy(buf, o); o += bytes; };
+  const copy = (arr, bytes) => { if (bytes > 0) { Buffer.from(arr.buffer, arr.byteOffset, bytes).copy(buf, o); o += bytes; } };
   copy(b.ids, 4 * n); copy(b.kinds, 4 * n); copy(b.rew, 4 * n); copy(b.obs, 4 * n * D);
-  copy(b.mask, n * A); o = pad4(o);
+  copy(b.mask, n * A);
+  const maskPad = pad4(n * A) - n * A;
+  for (let p = 0; p < maskPad; p++) buf[o++] = 0;
   for (const x of terms) i32(x.traj);
   for (const x of terms) { buf.writeFloatLE(x.reward, o); o += 4; }
   for (const x of terms) {
     const v = [x.win, x.round, x.lp, x.config, x.faShare || 0, x.rRound || 0, x.rLp || 0, x.shape || 0, x.seedOffset || 0, ...(x.r2 || [])];
     for (let j = 0; j < W; j++) { buf.writeFloatLE(v[j] || 0, o); o += 4; }
   }
-  return buf;
+  process.stdout.write(buf.subarray(0, totalSize));
 }
 function handle(type, payload) {
   if (type === 1) { env = new SPEnv(JSON.parse(payload.toString('utf8') || '{}')); out(1, Buffer.from(JSON.stringify(env.spec()))); return; }
-  if (type === 2) { out(3, batchFrame(env.reset())); return; }
+  if (type === 2) { writeBatchFrame(env.reset()); return; }
   if (type === 4) {
-    const acts = new Int32Array(payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.length));
-    out(3, batchFrame(env.step(acts))); return;
+    const n = payload.length >> 2;
+    let acts;
+    if ((payload.byteOffset & 3) === 0) acts = new Int32Array(payload.buffer, payload.byteOffset, n);
+    else {
+      if (actScratch.length < n) actScratch = new Int32Array(Math.max(n, actScratch.length * 2));
+      for (let i = 0; i < n; i++) actScratch[i] = payload.readInt32LE(i * 4);
+      acts = actScratch.subarray(0, n);
+    }
+    writeBatchFrame(env.step(acts)); return;
   }
   if (type === 6) {
     const msg = JSON.parse(payload.toString('utf8'));
